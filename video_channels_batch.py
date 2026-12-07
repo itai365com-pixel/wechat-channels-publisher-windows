@@ -165,7 +165,7 @@ class BatchPublisher(Publisher):
         self.task_browser = None
         self.use_embedded_browser = tk.BooleanVar(root, value=False)
         super().__init__(root)
-        root.title("视频号批量发布助手 v1.12.23")
+        root.title("视频号批量发布助手 v1.12.24")
         root.geometry(f"{min(1420, root.winfo_screenwidth() - 100)}x{min(960, root.winfo_screenheight() - 100)}")
         root.minsize(1060, 850)
         if auto_preview:
@@ -201,7 +201,7 @@ class BatchPublisher(Publisher):
         heading.grid(row=0, column=0, columnspan=3, sticky='ew', pady=(0, 10))
         heading.columnconfigure(1, weight=1)
         ttk.Label(heading, text="视频号批量发布", style="Heading.TLabel").grid(row=0, column=0, sticky='w')
-        ttk.Label(heading, text="单账号每日最多 6 条 · 单标签发布 · 立即发布随机间隔 5–15 分钟", style="Muted.TLabel").grid(row=0, column=1, sticky='w', padx=(14, 8))
+        ttk.Label(heading, text="单账号每日最多 30 条 · 单标签顺序发布 · 间隔 3–5 分钟随机", style="Muted.TLabel").grid(row=0, column=1, sticky='w', padx=(14, 8))
         ttk.Button(heading, text='词映官网', command=self.open_wordmotion).grid(row=0, column=2, sticky='e')
         accounts = ttk.Frame(panel)
         accounts.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 5))
@@ -732,7 +732,7 @@ class BatchPublisher(Publisher):
         if skipped:
             question += f"\n已核验的 {len(skipped)} 条会跳过。"
         if not draft and jobs:
-            question += "\n单账号每天最多发表 6 条，使用 1 个浏览器标签；立即发布的每条视频核验成功后随机等待 5–15 分钟再继续。定时发表按表格时间执行。达到每日额度后在曼谷次日继续。"
+            question += "\n单账号每天最多发表 30 条，使用 1 个浏览器标签顺序发布；立即发布的每条视频核验成功后随机等待 3–5 分钟再继续。定时发表按表格时间执行。达到每日额度后自动等到曼谷次日额度恢复。"
             if schedules[0]:
                 question += "\n等待后如已来不及提交定时发表，队列会暂停。"
         return action, record, None, question, len(jobs)

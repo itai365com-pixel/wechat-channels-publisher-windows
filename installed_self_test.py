@@ -67,18 +67,20 @@ def main(arguments=None):
             def quota():
                 now = datetime(2026, 5, 12, 9, tzinfo=BANGKOK)
                 budget = DailyPublishBudget(work, lambda: now)
-                for _ in range(6):
-                    budget.reserve('selftest')
+                for _ in range(10):
+                    for _ in range(3):
+                        budget.reserve('selftest')
+                    now += timedelta(hours=1)
                 try:
                     budget.reserve('selftest')
                 except DailyPublishLimitReached:
                     pass
                 else:
-                    raise AssertionError('7th daily reservation was accepted')
+                    raise AssertionError('31st daily reservation was accepted')
                 assert DailyPublishBudget(work, lambda: now).usage('selftest')['remaining'] == 0
                 now += timedelta(days=1)
                 budget.reserve('selftest')
-            check('persistent_daily_six_per_account', quota)
+            check('persistent_daily_thirty_per_account', quota)
 
             def analytics_report():
                 fixture = {'complete':True,'requested_count':1,'fetched_at':'2026-11-06T23:00:00+07:00',

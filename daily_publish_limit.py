@@ -10,11 +10,8 @@ import uuid
 from publisher_lock import AccountLock
 
 BANGKOK = timezone(timedelta(hours=7), 'Asia/Bangkok')
-DEFAULT_LIMIT = 6
-MAX_DAILY_LIMIT = 6
-# Kept as display/backward-compatible metadata only; daily capacity is the gate.
-HOURLY_LIMIT = 6
-ROUND_INTERVAL = timedelta(hours=1)
+DEFAULT_LIMIT = 30
+MAX_DAILY_LIMIT = 30
 SUBMIT_PHASES = {'submit_started', 'submit_returned_success', 'backend_verified', 'confirmed_on_platform', 'post_submit_unverified'}
 
 
@@ -23,10 +20,6 @@ class PublishLimitReached(RuntimeError):
 
 
 class DailyPublishLimitReached(PublishLimitReached):
-    pass
-
-
-class HourlyPublishLimitReached(PublishLimitReached):
     pass
 
 
@@ -53,8 +46,8 @@ class DailyPublishBudget:
         limit = policy.get('account_limits', {}).get(account, default)
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError('单日发表额度配置无效，已阻止提交。')
-        # Older local policies may still say 20 or 36. Never let persisted settings
-        # exceed the current six-per-account product limit.
+        # Older local policies may still say 20 or 36. Clamp them to the current
+        # thirty-per-account product limit.
         return min(limit, MAX_DAILY_LIMIT)
 
     def path(self, account):
@@ -121,22 +114,14 @@ class DailyPublishBudget:
         entries = [entry for key, entry in data['entries'].items()
                    if key != exclude and entry.get('state') != 'cancelled_before_click']
         used = sum(entry.get('day') == day for entry in entries)
-        recent = []
-        for entry in entries:
-            stamp = datetime.fromisoformat(entry.get('submitted_at') or entry['at'])
-            if stamp.tzinfo is None:
-                stamp = stamp.replace(tzinfo=BANGKOK)
-            if stamp > now - ROUND_INTERVAL:
-                recent.append(stamp)
         limit = self.limit(account)
         remaining = max(0, limit - used)
-        available = now
+        next_daily = now
         if not remaining:
-            available = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            next_daily = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
         return {'account': account, 'day': day, 'timezone': 'Asia/Bangkok', 'limit': limit,
-                'used': used, 'remaining': remaining, 'hourly_limit': HOURLY_LIMIT,
-                'hourly_used': len(recent), 'hourly_remaining': HOURLY_LIMIT,
-                'next_available_at': available.isoformat()}
+                'used': used, 'remaining': remaining,
+                'next_daily_at': next_daily.isoformat(), 'next_available_at': next_daily.isoformat()}
 
     def usage(self, account):
         account = account.strip().casefold()

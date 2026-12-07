@@ -4,9 +4,9 @@
 
 这是一款免费开源的 **微信视频号批量发布工具**，适用于 Windows 10 / 11。支持 Excel / CSV 文案导入、批量上传、定时发表、断点续发、发布去重和近 7 天播放 Top10 分析，也支持 TikTok、YouTube 批量发布和微信公众号 AI 图文草稿。
 
-<a href="https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.22/wechat-channels-publisher-windows-v1.12.22-x64.exe"><img src="docs/screenshots/download-windows.png" width="261" alt="下载 v1.12.22 Windows x64 安装包"></a>
+<a href="https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.24/wechat-channels-publisher-windows-v1.12.24-x64.exe"><img src="docs/screenshots/download-windows.png" width="261" alt="下载 v1.12.24 Windows x64 安装包"></a>
 
-[免费下载 v1.12.22 Windows 安装包](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.22/wechat-channels-publisher-windows-v1.12.22-x64.exe) · [版本说明与 SHA256 校验](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/tag/v1.12.22) · [中文更新日志](CHANGELOG.md)
+[免费下载 v1.12.24 Windows 安装包](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.24/wechat-channels-publisher-windows-v1.12.24-x64.exe) · [版本说明与 SHA256 校验](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/tag/v1.12.24) · [中文更新日志](CHANGELOG.md)
 
 [项目主页](https://itai365com-pixel.github.io/wechat-channels-publisher-windows/) · [视频号使用指南](#如何批量发布视频号视频) · [TikTok 使用指南](#tiktok-批量发布) · [YouTube 使用指南](#youtube-批量发布) · [多平台发布](#从一个页面启动多平台发布) · [公众号 AI 图文草稿](#微信公众号-ai-图文草稿)
 
@@ -51,8 +51,8 @@ ep002.mp4,第二条短标题,这里填写第二条视频简介
 ## 视频号定时发布与队列续发
 
 - 可保存草稿、立即发表或定时发表。平台定时发表的作品间隔可选 1、3、5 分钟，时间按曼谷时区填写。
-- 单个视频号账号每天最多提交 6 条（曼谷时间）。旧版本地额度设置即使保留 20 或 36 条，也按 6 条上限执行。草稿不计入额度，结果未知的提交保留额度。
-- 立即发布时，每条视频后台核验成功后随机等待 5–15 分钟再上传下一条；定时发布按表格时间执行。达到当天额度时，次日自动续发。等待期间可最小化窗口，请保持电脑和程序运行。
+- 单个视频号账号默认每天最多提交 30 条（曼谷时间）。已有的较低限额设置继续生效。草稿不计入额度，结果未知的提交保留额度。
+- 立即发布固定使用 1 个浏览器标签顺序处理；每条视频后台核验成功后随机等待 3–5 分钟再发布下一条。定时发布按表格时间执行。达到每日额度后自动等到曼谷次日额度恢复。等待期间可最小化窗口，请保持电脑和程序运行。
 - 平台定时发表仍使用预览时间，错过提交时间时暂停并提示检查。
 
 ## 发布记录、断点续发和已发布去重

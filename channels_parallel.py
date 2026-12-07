@@ -1,4 +1,4 @@
-"""Two concurrent upload tabs, serial submission, and durable publishing rounds."""
+"""Single-tab uploads with durable publishing rounds."""
 from __future__ import annotations
 
 import argparse
@@ -25,8 +25,8 @@ from uploader.tencent_uploader.main import (
 
 
 MAX_TABS = 1
-MIN_POST_INTERVAL_MINUTES = 5
-MAX_POST_INTERVAL_MINUTES = 15
+MIN_POST_INTERVAL_MINUTES = 3
+MAX_POST_INTERVAL_MINUTES = 5
 
 
 class ReadyFirstScheduler:
@@ -351,7 +351,8 @@ class ParallelPublisher:
             pending = any(id(item) in self.selected and item is not row
                           and item.get('status') in ('pending', 'failed_before_submit')
                           and item.get('phase') not in SUBMIT_PHASES for item in self.record['items'])
-            if pending and self.budget.usage(self.record['account'])['remaining']:
+            usage = self.budget.usage(self.record['account'])
+            if pending and usage['remaining']:
                 minutes = random.randint(MIN_POST_INTERVAL_MINUTES, MAX_POST_INTERVAL_MINUTES)
                 deadline = self.budget.current_time() + timedelta(minutes=minutes)
                 await self.wait_until(deadline, state_field='next_submit_at', status='waiting_between_posts',
@@ -491,6 +492,7 @@ class ParallelPublisher:
                     self.record['daily_budget'] = usage
                     now = self.budget.current_time()
                     quota_time = datetime.fromisoformat(usage['next_available_at'])
+                    daily_time = datetime.fromisoformat(usage['next_daily_at'])
                     interval_time = datetime.fromisoformat(self.record['next_submit_at']) if self.record.get('next_submit_at') else now
                     if interval_time <= now and self.record.get('next_submit_at'):
                         self.record.pop('next_submit_at', None)
@@ -498,9 +500,16 @@ class ParallelPublisher:
                         interval_time = now
                     deadline = max(quota_time, interval_time)
                     if deadline > now:
-                        state_field = 'next_submit_at' if interval_time >= quota_time else 'next_run_at'
-                        status = 'waiting_between_posts' if state_field == 'next_submit_at' else 'waiting_for_daily_quota'
-                        await self.wait_until(deadline, state_field=state_field, status=status)
+                        if interval_time > now and interval_time >= quota_time:
+                            state_field, status = 'next_submit_at', 'waiting_between_posts'
+                            message = f'下一条将在 {interval_time.astimezone(BANGKOK):%H:%M}（曼谷时间）后继续'
+                        elif daily_time > now:
+                            state_field, status = 'next_run_at', 'waiting_for_daily_quota'
+                            message = f'已达到每日 {usage["limit"]} 条额度，曼谷时间次日 {deadline.astimezone(BANGKOK):%m-%d %H:%M} 自动继续'
+                        else:
+                            state_field, status = 'next_submit_at', 'waiting_between_posts'
+                            message = f'下一条将在 {deadline.astimezone(BANGKOK):%H:%M}（曼谷时间）后继续'
+                        await self.wait_until(deadline, state_field=state_field, status=status, message=message)
                         continue
                     capacity = usage['remaining']
                     if not capacity:
