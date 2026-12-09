@@ -1,10 +1,15 @@
 """Shared publishing settings and minute-accurate Bangkok schedules."""
 from datetime import datetime, timedelta, timezone
+import logging
+from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
 
+from publisher_preferences import load_collection_history, remember_collection_name
+
 BANGKOK = timezone(timedelta(hours=7), "Asia/Bangkok")
 TIME_FORMAT = "%Y-%m-%d %H:%M"
+COLLECTION_HISTORY = Path(__file__).resolve().parent / ".local" / "gui" / "collection-history.json"
 
 
 def normalize_short_title(value):
@@ -102,6 +107,7 @@ class OptionsPanel(ttk.LabelFrame):
     def __init__(self, parent, batch=False):
         super().__init__(parent, text="发布设置", padding=(8, 5))
         self.collection = tk.StringVar(self)
+        self._saved_collection = ""
         self.original = tk.BooleanVar(self, value=False)
         self.label = tk.StringVar(self, value="不设置")
         self.scheduled = tk.BooleanVar(self, value=False)
@@ -109,8 +115,12 @@ class OptionsPanel(ttk.LabelFrame):
         self.interval = tk.StringVar(self, value="1")
         self.columnconfigure(1, weight=1)
         ttk.Label(self, text="添加到合集").grid(row=0, column=0, sticky="w", padx=(0, 8))
-        collection = ttk.Entry(self, textvariable=self.collection, width=12)
-        collection.grid(row=0, column=1, sticky="ew", padx=(0, 12))
+        self.collection_box = ttk.Combobox(
+            self, textvariable=self.collection, width=12, postcommand=self.refresh_collection_history
+        )
+        self.collection_box.grid(row=0, column=1, sticky="ew", padx=(0, 12))
+        for event in ("<FocusOut>", "<Return>", "<<ComboboxSelected>>"):
+            self.collection_box.bind(event, self.remember_collection)
         original = ttk.Checkbutton(self, text="声明原创", variable=self.original)
         original.grid(row=0, column=2, sticky="w", padx=(0, 12))
         scheduled = ttk.Checkbutton(self, text="定时发表", variable=self.scheduled)
@@ -131,11 +141,31 @@ class OptionsPanel(ttk.LabelFrame):
             self.interval_box.pack(side="left", padx=4)
             ttk.Label(self.schedule_row, text="分钟").pack(side="left")
         ttk.Label(self.schedule_row, text="须提前超过 2 小时", style="Muted.TLabel").pack(side="left", padx=(12, 0))
-        self.controls = [collection, original, label, scheduled, self.first_entry]
+        self.controls = [self.collection_box, original, label, scheduled, self.first_entry]
         if self.interval_box is not None:
             self.controls.append(self.interval_box)
         self.scheduled.trace_add("write", self.toggle_schedule)
         self.toggle_schedule()
+
+    def refresh_collection_history(self):
+        self.collection_box.configure(values=load_collection_history(COLLECTION_HISTORY))
+
+    def set_collection(self, value):
+        """Restore the queue's collection without recording it as a new edit."""
+        self.collection.set(value)
+        self._saved_collection = self.collection.get().strip()
+
+    def remember_collection(self, _event=None):
+        name = self.collection.get().strip()
+        if not name or name == self._saved_collection:
+            return
+        try:
+            history = remember_collection_name(COLLECTION_HISTORY, name)
+        except OSError:
+            logging.getLogger(__name__).warning("无法保存合集历史", exc_info=True)
+            return
+        self._saved_collection = name
+        self.collection_box.configure(values=history)
 
     def toggle_schedule(self, *_):
         enabled = bool(self.scheduled.get())

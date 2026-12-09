@@ -165,7 +165,7 @@ class BatchPublisher(Publisher):
         self.task_browser = None
         self.use_embedded_browser = tk.BooleanVar(root, value=False)
         super().__init__(root)
-        root.title("视频号批量发布助手 v1.12.24")
+        root.title("视频号批量发布助手 v1.12.25")
         root.geometry(f"{min(1420, root.winfo_screenwidth() - 100)}x{min(960, root.winfo_screenheight() - 100)}")
         root.minsize(1060, 850)
         if auto_preview:
@@ -883,7 +883,7 @@ class BatchPublisher(Publisher):
             self.sheet.set(record.get('sheet', ''))
             self.sheet_box['values'] = (record.get('sheet', ''),)
             settings = record['options']
-            self.options.collection.set(settings['collection'])
+            self.options.set_collection(settings['collection'])
             self.options.original.set(settings['declare_original'])
             self.options.label.set(settings['content_label'] or '不设置')
             self.options.scheduled.set(settings['scheduled'])

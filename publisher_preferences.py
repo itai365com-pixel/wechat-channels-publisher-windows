@@ -1,8 +1,11 @@
-"""Local batch window preferences; never write to a source table."""
+"""Local publishing preferences; never write to a source table."""
 import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+
+COLLECTION_HISTORY_LIMIT = 3
 
 
 def write_local_json(path, data):
@@ -14,6 +17,52 @@ def write_local_json(path, data):
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def _recent_collection_names(values):
+    names = []
+    for value in values:
+        if isinstance(value, str):
+            name = value.strip()
+            if name and name not in names:
+                names.append(name)
+                if len(names) == COLLECTION_HISTORY_LIMIT:
+                    break
+    return names
+
+
+def _batch_collection_names(folder):
+    def last_updated(path):
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return 0
+
+    for path in sorted(folder.glob('*.json'), key=last_updated, reverse=True):
+        try:
+            batch = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if isinstance(batch, dict) and isinstance(batch.get('options'), dict):
+            yield batch['options'].get('collection')
+
+
+def load_collection_history(path):
+    try:
+        history = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return _recent_collection_names(_batch_collection_names(path.parent / 'batches'))
+    except (OSError, ValueError):
+        return []
+    return _recent_collection_names(history) if isinstance(history, list) else []
+
+
+def remember_collection_name(path, name):
+    previous = load_collection_history(path)
+    history = _recent_collection_names([name, *previous])
+    if history != previous or not path.exists():
+        write_local_json(path, history)
+    return history
 
 
 def load_batch_paths(path):

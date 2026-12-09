@@ -41,7 +41,7 @@ class Publisher:
         self.login_status = tk.StringVar(value="")
         self.quota_status = tk.StringVar(value="单账号每日最多 30 条（曼谷时间）· 单标签顺序发布 · 每条间隔随机 3–5 分钟")
         self.controls: list = []
-        root.title("视频号发布助手 v1.12.24")
+        root.title("视频号发布助手 v1.12.25")
         icon = ROOT / "assets" / "publisher-mark.ico"
         if sys.platform == "win32" and icon.is_file():
             root.iconbitmap(default=str(icon))
@@ -424,6 +424,7 @@ class Publisher:
         if self.busy:
             messagebox.showinfo("任务正在进行", "请等待任务结束后再关闭，以便保存登录或发布结果。\n若浏览器需要扫码或验证，请直接在浏览器中完成。", parent=self.root)
             return
+        self.options.remember_collection()
         self.root.after_cancel(self.poll_id)
         self.root.destroy()
 

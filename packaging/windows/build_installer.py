@@ -84,14 +84,15 @@ def prepare(stage, browsers):
         if relative.startswith(('cookies/', 'logs/', '.local/gui/batches/', '.local/gui/daily-quota/',
                                 '.local/gui/first-comments/', '.local/gui/tiktok/', '.local/gui/youtube/', '.local/gui/webview2/',
                                 '.local/gui/official-account/',
-                                '.local/gui/batch-paths.json', '.local/gui/reports/', '.local/gui/diagnostics/', '.local/gui/completions/', '.local/gui/history-backups/')):
+                                '.local/gui/batch-paths.json', '.local/gui/collection-history.json',
+                                '.local/gui/reports/', '.local/gui/diagnostics/', '.local/gui/completions/', '.local/gui/history-backups/')):
             raise ValueError(f'Private state must never be packaged: {relative}')
         if '__editable__' in relative or path.suffix.lower() in ('.mp4','.xlsx','.log'):
             raise ValueError(f'Unexpected private/development file: {relative}')
         with path.open('rb') as stream:
             digest = hashlib.file_digest(stream,'sha256').hexdigest()
         entries.append({'path':relative,'bytes':path.stat().st_size,'sha256':digest})
-    manifest = {'version':'1.12.24','architecture':'windows-x64','private_state_included':False,
+    manifest = {'version':'1.12.25','architecture':'windows-x64','private_state_included':False,
                 'files':entries, 'total_bytes':sum(entry['bytes'] for entry in entries)}
     (stage/'bundle-manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
     print(json.dumps({'stage':str(stage),'files':len(entries),'bytes':manifest['total_bytes']},ensure_ascii=False),flush=True)

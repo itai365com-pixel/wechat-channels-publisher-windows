@@ -4,9 +4,9 @@
 
 这是一款免费开源的 **微信视频号批量发布工具**，适用于 Windows 10 / 11。支持 Excel / CSV 文案导入、批量上传、定时发表、断点续发、发布去重和近 7 天播放 Top10 分析，也支持 TikTok、YouTube 批量发布和微信公众号 AI 图文草稿。
 
-<a href="https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.24/wechat-channels-publisher-windows-v1.12.24-x64.exe"><img src="docs/screenshots/download-windows.png" width="261" alt="下载 v1.12.24 Windows x64 安装包"></a>
+<a href="https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.25/wechat-channels-publisher-windows-v1.12.25-x64.exe"><img src="docs/screenshots/download-windows.png" width="261" alt="下载 v1.12.25 Windows x64 安装包"></a>
 
-[免费下载 v1.12.24 Windows 安装包](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.24/wechat-channels-publisher-windows-v1.12.24-x64.exe) · [版本说明与 SHA256 校验](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/tag/v1.12.24) · [中文更新日志](CHANGELOG.md)
+[免费下载 v1.12.25 Windows 安装包](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.25/wechat-channels-publisher-windows-v1.12.25-x64.exe) · [版本说明与 SHA256 校验](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/tag/v1.12.25) · [中文更新日志](CHANGELOG.md)
 
 [项目主页](https://itai365com-pixel.github.io/wechat-channels-publisher-windows/) · [视频号使用指南](#如何批量发布视频号视频) · [TikTok 使用指南](#tiktok-批量发布) · [YouTube 使用指南](#youtube-批量发布) · [多平台发布](#从一个页面启动多平台发布) · [公众号 AI 图文草稿](#微信公众号-ai-图文草稿)
 
@@ -33,6 +33,8 @@
 3. 选择视频文件夹和文案表格，点击「读取表格 / 更新预览」。支持 `.xlsx`、`.csv` 和 `.tsv`。
 4. 在预览里核对文件名、短标题和简介。可以输入 `ep001-ep010` 选择一段连续编号的视频。
 5. 设置合集、原创声明、视频标注和发表时间，核对后提交。发布结果以视频号后台核验为准。
+
+「添加到合集」可以手动输入，也可从下拉列表选择最近填写的 3 个不同合集。历史仅保存在本机，输入框默认留空。
 
 安装目录中有一份示例文案表，也可使用下面的格式。简介里的 `#话题` 会原样填写。
 
