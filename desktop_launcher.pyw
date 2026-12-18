@@ -24,7 +24,7 @@ def main():
         raise SystemExit(self_test(arguments[1:]))
     else:
         script = 'video_channels_gui.py' if arguments and arguments[0] == '--single' else 'video_channels_batch.py'
-        forwarded = arguments if arguments and arguments[0] in ('--inspect', '--resume') else []
+        forwarded = arguments if arguments and arguments[0] in ('--inspect', '--resume', '--channel-account') else []
         sys.argv = [str(root/script), *forwarded]
         runpy.run_path(str(root/script), run_name='__main__')
 

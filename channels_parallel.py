@@ -25,8 +25,8 @@ from uploader.tencent_uploader.main import (
 
 
 MAX_TABS = 1
-MIN_POST_INTERVAL_MINUTES = 3
-MAX_POST_INTERVAL_MINUTES = 5
+MIN_POST_INTERVAL_MINUTES = 5
+MAX_POST_INTERVAL_MINUTES = 10
 
 
 class ReadyFirstScheduler:
@@ -226,7 +226,7 @@ class ParallelPublisher:
             if row.get('status') in FINISHED_ITEMS:
                 continue
             if row.get('status') not in ('pending', 'failed_before_submit'):
-                raise ValueError(f'{Path(file).name} 结果待核对，不能重新上传')
+                raise ValueError(f'{Path(file).name} 结果待核对，请先点击「核对待确认」查询视频号后台。')
             if row.get('phase') in SUBMIT_PHASES:
                 raise ValueError(f'{Path(file).name} 存在点击发表记录，须核对后台结果后再处理')
             if row.get('decode_error'):
@@ -351,10 +351,14 @@ class ParallelPublisher:
             pending = any(id(item) in self.selected and item is not row
                           and item.get('status') in ('pending', 'failed_before_submit')
                           and item.get('phase') not in SUBMIT_PHASES for item in self.record['items'])
-            usage = self.budget.usage(self.record['account'])
-            if pending and usage['remaining']:
+            if pending:
                 minutes = random.randint(MIN_POST_INTERVAL_MINUTES, MAX_POST_INTERVAL_MINUTES)
                 deadline = self.budget.current_time() + timedelta(minutes=minutes)
+                if not self.budget.usage(self.record['account'])['remaining']:
+                    # Keep the interval if the quota resets shortly after this post.
+                    self.record['next_submit_at'] = deadline.isoformat()
+                    self.save()
+                    return
                 await self.wait_until(deadline, state_field='next_submit_at', status='waiting_between_posts',
                                       message=f'下一条将在随机间隔 {minutes} 分钟后继续')
 

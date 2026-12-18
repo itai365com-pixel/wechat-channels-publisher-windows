@@ -11,12 +11,13 @@ import subprocess
 import sys
 import threading
 import webbrowser
+from uuid import uuid4
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 from publisher_options import OptionsPanel, option_arguments, options_summary, planned_times, scrollable_panel, initialize_desktop_app, short_title_issues, normalize_short_title
 from publisher_lock import AccountLock
-from channels_account_names import account_labels
+from channels_account_names import ADD_ACCOUNT_ACTION, account_labels, embedded_username, saved_account_aliases
 from daily_publish_limit import DailyPublishBudget, PublishLimitReached
 
 ROOT = Path(__file__).resolve().parent
@@ -24,7 +25,7 @@ ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 class Publisher:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, *, fixed_account=None):
         self.root = root
         self.busy = False
         self.events: queue.Queue = queue.Queue()
@@ -33,15 +34,17 @@ class Publisher:
         self.video = tk.StringVar()
         self.title = tk.StringVar()
         self.tags = tk.StringVar()
-        self.account = tk.StringVar(value="creator")
+        self.fixed_account = fixed_account
+        self.account = tk.StringVar(value=fixed_account or "creator")
         self.account_display = tk.StringVar(value=self.account.get())
         self.account_names = {}
+        self.account_before_add = None
         self.status = tk.StringVar(value="就绪 · 选择视频后填写发布内容")
         self.file_info = tk.StringVar(value="支持 MP4、MOV 等视频文件")
         self.login_status = tk.StringVar(value="")
-        self.quota_status = tk.StringVar(value="单账号每日最多 30 条（曼谷时间）· 单标签顺序发布 · 每条间隔随机 3–5 分钟")
+        self.quota_status = tk.StringVar(value="单账号每日最多 120 条（曼谷时间）· 单标签顺序发布 · 每条间隔随机 5–10 分钟")
         self.controls: list = []
-        root.title("视频号发布助手 v1.12.25")
+        root.title("视频号发布助手 v1.12.30")
         icon = ROOT / "assets" / "publisher-mark.ico"
         if sys.platform == "win32" and icon.is_file():
             root.iconbitmap(default=str(icon))
@@ -85,15 +88,16 @@ class Publisher:
         self.account_box = ttk.Combobox(accounts, textvariable=self.account_display, state="readonly", width=20, font=("Microsoft YaHei UI", 10))
         self.account_box.grid(row=0, column=1, sticky="w")
         self.account_box.bind("<<ComboboxSelected>>", self.select_account)
-        ttk.Label(accounts, textvariable=self.quota_status, style='Muted.TLabel').grid(row=1, column=0, columnspan=4, sticky='w', pady=(7, 0))
+        ttk.Label(accounts, textvariable=self.quota_status, style='Muted.TLabel').grid(row=1, column=0, columnspan=6, sticky='w', pady=(7, 0))
         check = ttk.Button(accounts, text="检查登录", command=self.check_login)
         check.grid(row=0, column=2, padx=(8, 8))
         login = ttk.Button(accounts, text="扫码登录", command=self.login)
         login.grid(row=0, column=3)
+        add = ttk.Button(accounts, text=ADD_ACCOUNT_ACTION, command=self.add_account)
+        add.grid(row=0, column=4, padx=(8, 0))
         stats = ttk.Button(accounts, text='近7天Top10与分析', command=self.show_statistics)
-        stats.grid(row=0, column=4, padx=(8,0))
-        self.controls.append(stats)
-        self.controls.extend([check, login])
+        stats.grid(row=0, column=5, padx=(8,0))
+        self.controls.extend([check, login, add, stats])
         ttk.Label(panel, textvariable=self.login_status, style="Muted.TLabel").grid(row=3, column=0, sticky="w", pady=(1, 16))
 
         ttk.Label(panel, text="视频文件 *", style="Field.TLabel").grid(row=4, column=0, sticky="w")
@@ -144,7 +148,9 @@ class Publisher:
 
     def refresh_accounts(self):
         cookies = ROOT / "cookies"
-        aliases = sorted(p.stem[len("tencent_"):] for p in cookies.glob("tencent_*.json")) or ["creator"]
+        aliases = saved_account_aliases(ROOT) or ["creator"]
+        if self.fixed_account:
+            aliases = [self.fixed_account]
         self.account_names = account_labels(aliases, cookies)
         self.account_box["values"] = list(self.account_names.values())
         if self.account.get() not in self.account_names:
@@ -161,10 +167,15 @@ class Publisher:
     def refresh_account_status(self):
         self.account_display.set(self.account_names.get(self.account.get(), self.account.get()))
         saved = (ROOT / "cookies" / f"tencent_{self.account.get()}.json").is_file()
-        self.login_status.set("已保存登录会话 · 发布前会自动检查有效性" if saved else "尚未保存登录会话 · 请先扫码登录")
+        if saved:
+            self.login_status.set("已保存登录会话 · 发布前会自动检查有效性")
+        elif embedded_username(ROOT, self.account.get()):
+            self.login_status.set("已保存内嵌浏览器登录会话")
+        else:
+            self.login_status.set("尚未保存登录会话 · 请先扫码登录")
         try:
             usage = DailyPublishBudget(ROOT).usage(self.account.get())
-            self.quota_status.set(f'今日 {usage["used"]}/{usage["limit"]} 条 · 单标签 · 随机间隔 3–5 分钟')
+            self.quota_status.set(f'今日 {usage["used"]}/{usage["limit"]} 条 · 单标签 · 随机间隔 5–10 分钟')
         except Exception as exc:
             self.quota_status.set(f'无法读取提交额度：{exc}')
 
@@ -265,6 +276,19 @@ class Publisher:
     def login(self):
         self.start(["login", "--account", self.account.get(), "--headed"], "扫码登录")
 
+    def add_account(self):
+        if self.busy:
+            return
+        self.account_before_add = self.account.get()
+        alias = f"channel-{uuid4().hex}"
+        self.account.set(alias)
+        if self.start(["add-account", "--account", alias, "--headed"], ADD_ACCOUNT_ACTION):
+            self.status.set("请用要添加的视频号扫码，并在微信里确认账号")
+        else:
+            self.account.set(self.account_before_add)
+            self.account_before_add = None
+            self.refresh_accounts()
+
     def start(self, arguments: list[str], action: str):
         if self.busy:
             return False
@@ -339,10 +363,14 @@ class Publisher:
                     self.account_lock.release()
                     self.busy = False
                     self.progress.stop()
-                    self.account_box.configure(state="readonly")
+                    self.account_box.configure(state="disabled" if self.fixed_account else "readonly")
                     for control in self.controls:
                         control.configure(state="normal")
                     self.options.toggle_schedule()
+                    if action == ADD_ACCOUNT_ACTION:
+                        if code and self.account_before_add is not None:
+                            self.account.set(self.account_before_add)
+                        self.account_before_add = None
                     self.refresh_accounts()
                     if code == 0:
                         if action == "检查登录":
@@ -351,6 +379,9 @@ class Publisher:
                         elif action == "扫码登录":
                             self.login_status.set("登录有效 · 会话已保存")
                             self.status.set("扫码登录成功")
+                        elif action == ADD_ACCOUNT_ACTION:
+                            self.login_status.set("新视频号登录有效 · 会话已单独保存")
+                            self.status.set("添加成功 · 可从账号下拉框切换")
                         else:
                             self.status.set(f"{action}流程已完成 · 请到视频号后台核对结果")
                     else:

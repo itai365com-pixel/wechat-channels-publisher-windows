@@ -10,8 +10,8 @@ import uuid
 from publisher_lock import AccountLock
 
 BANGKOK = timezone(timedelta(hours=7), 'Asia/Bangkok')
-DEFAULT_LIMIT = 30
-MAX_DAILY_LIMIT = 30
+DEFAULT_LIMIT = 120
+MAX_DAILY_LIMIT = 120
 SUBMIT_PHASES = {'submit_started', 'submit_returned_success', 'backend_verified', 'confirmed_on_platform', 'post_submit_unverified'}
 
 
@@ -46,8 +46,7 @@ class DailyPublishBudget:
         limit = policy.get('account_limits', {}).get(account, default)
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError('单日发表额度配置无效，已阻止提交。')
-        # Older local policies may still say 20 or 36. Clamp them to the current
-        # thirty-per-account product limit.
+        # Honor configured account limits up to the product cap.
         return min(limit, MAX_DAILY_LIMIT)
 
     def path(self, account):

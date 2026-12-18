@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
-from patchright.async_api import Page
+from patchright.async_api import Page, TimeoutError as BrowserTimeout
 from patchright.async_api import Playwright
 from patchright.async_api import async_playwright
 
@@ -727,14 +727,18 @@ class TencentBaseUploader(BaseVideoUploader):
         if await field.count():
             await field.fill(value)
             await field.press("Tab")
-            invalid = page.get_by_text("标题包含特殊字符", exact=False).first
-            if await invalid.count() and await invalid.is_visible():
-                raise RuntimeError(f"短标题校验失败，尚未点击发表：{await invalid.inner_text()}")
+            await self.check_short_title_feedback(page)
             tencent_logger.info(_msg("🏷️", f"短标题已填写（{len(value)}字）：{value}"))
         else:
             if short_title is not None or getattr(self, "description_only", False):
                 raise RuntimeError("未找到视频号短标题输入框，已停止发布")
             tencent_logger.info(_msg("🧾", "未找到短标题输入框，跳过短标题"))
+
+    async def check_short_title_feedback(self, page: Page) -> None:
+        warnings = page.get_by_text(re.compile(r"标题包含特殊字符|标题超过\d+字限制"))
+        for warning in await warnings.all():
+            if await warning.is_visible():
+                raise RuntimeError(f"短标题校验失败，尚未点击发表：{await warning.inner_text()}")
 
     async def _dismiss_switch_account_dialog(self, page: Page) -> None:
         # 视频号上传后偶发弹出「切换视频号」对话框(.changeAccount-dialog / .common-dialog)遮挡发布表单。
@@ -783,22 +787,25 @@ class TencentBaseUploader(BaseVideoUploader):
         if not self.collection_name:
             return
         try:
-            trigger = page.get_by_text("添加到合集").first
-            if await trigger.count() == 0:
+            trigger = page.get_by_text("添加到合集", exact=True).first
+            try:
+                await trigger.wait_for(state="visible", timeout=15000)
+            except BrowserTimeout as exc:
                 if self.require_collection:
-                    raise RuntimeError("发布页面未发现“添加到合集”入口")
+                    raise RuntimeError("发布页面未发现“添加到合集”入口") from exc
                 tencent_logger.info(_msg("🧾", "当前页面未发现「添加到合集」入口，跳过归集"))
                 return
             dropdown = trigger.locator("xpath=following-sibling::div").first
             await dropdown.click(timeout=8000)
-            await page.wait_for_timeout(800)
 
             option = dropdown.locator(".option-list-wrap .option-item").filter(
                 has=page.get_by_text(self.collection_name, exact=True)
             )
-            if await option.count() == 0:
+            try:
+                await option.first.wait_for(state="attached", timeout=8000)
+            except BrowserTimeout as exc:
                 if self.require_collection:
-                    raise RuntimeError(f"未找到指定合集：{self.collection_name}")
+                    raise RuntimeError(f"未找到指定合集：{self.collection_name}") from exc
                 tencent_logger.warning(
                     _msg("😵", f"合集下拉框未找到「{self.collection_name}」，跳过归集，保持未选状态")
                 )
@@ -963,6 +970,7 @@ class TencentBaseUploader(BaseVideoUploader):
                     f"视频号上传超过 {timeout_seconds} 秒仍未完成（「发表」按钮一直不可用）"
                 )
             try:
+                await self.check_short_title_feedback(page)
                 publish_button = page.locator('div.form-btns button:has-text("发表"):visible').first
                 if await publish_button.count():
                     button_class = await publish_button.get_attribute("class")

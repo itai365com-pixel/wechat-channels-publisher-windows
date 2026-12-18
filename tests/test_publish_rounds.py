@@ -25,10 +25,10 @@ class BudgetTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             clock = Clock(23, 50)
             budget = DailyPublishBudget(folder, clock)
-            Path(folder, '.local/gui/publish-policy.json').write_text('{"daily_limit":36,"account_limits":{"limited":3,"legacy":20}}')
+            Path(folder, '.local/gui/publish-policy.json').write_text('{"daily_limit":150,"account_limits":{"limited":3,"legacy":20}}')
             for _ in range(6):
                 budget.reserve('DEMO')
-            self.assertEqual(budget.usage('demo')['limit'], 30)
+            self.assertEqual(budget.usage('demo')['limit'], 120)
             self.assertEqual(budget.usage('limited')['limit'], 3)
             self.assertEqual(budget.usage('legacy')['limit'], 20)
             clock.now += timedelta(minutes=10)
@@ -45,12 +45,12 @@ class BudgetTests(unittest.TestCase):
                 except DailyPublishLimitReached:
                     return None
             with ThreadPoolExecutor(max_workers=8) as pool:
-                tokens = [token for token in pool.map(submit, range(35)) if token]
-            self.assertEqual(len(tokens), 30)
+                tokens = [token for token in pool.map(submit, range(125)) if token]
+            self.assertEqual(len(tokens), 120)
             budget.update(tokens[0], 'cancelled_before_click')
             budget.reserve('demo')
             budget.reserve('other-account')
-            self.assertEqual(budget.usage('demo')['used'], 30)
+            self.assertEqual(budget.usage('demo')['used'], 120)
 
     def test_dispatch_moves_reservation_to_actual_bangkok_day(self):
         with TemporaryDirectory() as folder:
@@ -79,7 +79,7 @@ class SimulatedPublisher(ParallelPublisher):
 
 
 class RoundTests(unittest.IsolatedAsyncioTestCase):
-    def publisher(self, folder, clock, count=37, *, path=None, stop=None, draft=False):
+    def publisher(self, folder, clock, count=127, *, path=None, stop=None, draft=False):
         path = path or Path(folder, 'demo.json')
         record = None if path.exists() else {'account':'demo','draft':draft,'items':[
             {'file':f'demo{i:03}.mp4','status':'pending'} for i in range(count)]}
@@ -100,14 +100,14 @@ class RoundTests(unittest.IsolatedAsyncioTestCase):
             runner = self.publisher(folder, clock)
             self.assertEqual(await runner.run(), 0)
             self.assertEqual(runner.tabs, 1)
-            self.assertEqual([count for _, count in runner.rounds], [30,7])
+            self.assertEqual([count for _, count in runner.rounds], [120,7])
             self.assertEqual(runner.rounds[-1][0], datetime(2026,5,13,0,0,tzinfo=BANGKOK))
             self.assertEqual(runner.record['status'], 'completed')
 
     async def test_pause_and_resume_keep_round_deadline(self):
         with TemporaryDirectory() as folder:
             clock = Clock()
-            runner = self.publisher(folder, clock, 31, stop=threading.Event())
+            runner = self.publisher(folder, clock, 121, stop=threading.Event())
             self.assertEqual(await runner.run(), 0)
             self.assertEqual(runner.record['status'], 'paused')
             saved = json.loads(runner.path.read_text(encoding='utf-8'))

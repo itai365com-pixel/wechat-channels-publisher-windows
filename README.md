@@ -4,9 +4,9 @@
 
 这是一款免费开源的 **微信视频号批量发布工具**，适用于 Windows 10 / 11。支持 Excel / CSV 文案导入、批量上传、定时发表、断点续发、发布去重和近 7 天播放 Top10 分析，也支持 TikTok、YouTube 批量发布和微信公众号 AI 图文草稿。
 
-<a href="https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.25/wechat-channels-publisher-windows-v1.12.25-x64.exe"><img src="docs/screenshots/download-windows.png" width="261" alt="下载 v1.12.25 Windows x64 安装包"></a>
+<a href="https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.30/wechat-channels-publisher-windows-v1.12.30-x64.exe"><img src="docs/screenshots/download-windows.png" width="261" alt="下载 v1.12.30 Windows x64 安装包"></a>
 
-[免费下载 v1.12.25 Windows 安装包](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.25/wechat-channels-publisher-windows-v1.12.25-x64.exe) · [版本说明与 SHA256 校验](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/tag/v1.12.25) · [中文更新日志](CHANGELOG.md)
+[免费下载 v1.12.30 Windows 安装包](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.30/wechat-channels-publisher-windows-v1.12.30-x64.exe) · [版本说明与 SHA256 校验](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/tag/v1.12.30) · [中文更新日志](CHANGELOG.md)
 
 [项目主页](https://itai365com-pixel.github.io/wechat-channels-publisher-windows/) · [视频号使用指南](#如何批量发布视频号视频) · [TikTok 使用指南](#tiktok-批量发布) · [YouTube 使用指南](#youtube-批量发布) · [多平台发布](#从一个页面启动多平台发布) · [公众号 AI 图文草稿](#微信公众号-ai-图文草稿)
 
@@ -29,12 +29,12 @@
 <a href="docs/screenshots/batch-publishing-v1.12.21.png"><img src="docs/screenshots/batch-publishing-v1.12.21.png" width="70%" alt="v1.12.21 视频号页的示例文案、发布队列和独立发布设置"></a>
 
 1. 下载并运行 Releases 里的 `.exe`，从开始菜单打开「视频号批量发布助手」。单条发布也有单独入口。
-2. 选择本地账号并用微信扫码登录。
+2. 选择本地账号并用微信扫码登录。可点击「添加账号」新增视频号，或用「打开独立窗口」分别录入各账号的发布设置。
 3. 选择视频文件夹和文案表格，点击「读取表格 / 更新预览」。支持 `.xlsx`、`.csv` 和 `.tsv`。
 4. 在预览里核对文件名、短标题和简介。可以输入 `ep001-ep010` 选择一段连续编号的视频。
 5. 设置合集、原创声明、视频标注和发表时间，核对后提交。发布结果以视频号后台核验为准。
 
-「添加到合集」可以手动输入，也可从下拉列表选择最近填写的 3 个不同合集。历史仅保存在本机，输入框默认留空。
+「添加到合集」可以手动输入，也可从下拉列表选择最近填写的 3 个不同合集。各视频号的合集历史和发布设置保存在本机。
 
 安装目录中有一份示例文案表，也可使用下面的格式。简介里的 `#话题` 会原样填写。
 
@@ -47,19 +47,20 @@ ep002.mp4,第二条短标题,这里填写第二条视频简介
 ## 视频号批量上传与 Excel / CSV 文案
 
 - 自动恢复上次使用的视频文件夹、文案表格和工作表。两个「选择」窗口分别记住各自的目录。
-- 短标题中的中文、英文逗号在预览或保存编辑时替换为空格，简介和表格原文会保留。
+- 预览和编辑时会将短标题中的中英文逗号及间隔号（·）替换为空格。平台提示标题超长或含特殊字符时，助手会在发表前显示具体原因。
 - 视频号使用单个浏览器标签顺序上传。
 
 ## 视频号定时发布与队列续发
 
 - 可保存草稿、立即发表或定时发表。平台定时发表的作品间隔可选 1、3、5 分钟，时间按曼谷时区填写。
-- 单个视频号账号默认每天最多提交 30 条（曼谷时间）。已有的较低限额设置继续生效。草稿不计入额度，结果未知的提交保留额度。
-- 立即发布固定使用 1 个浏览器标签顺序处理；每条视频后台核验成功后随机等待 3–5 分钟再发布下一条。定时发布按表格时间执行。达到每日额度后自动等到曼谷次日额度恢复。等待期间可最小化窗口，请保持电脑和程序运行。
+- 助手默认每个视频号账号每天最多提交 120 条（曼谷时间）。已有的较低限额设置继续生效。草稿不计入额度，结果未知的提交保留额度。
+- 立即发布固定使用 1 个浏览器标签顺序处理；每条视频后台核验成功后随机等待 5–10 分钟再发布下一条。定时发布按表格时间执行。达到每日额度后自动等到曼谷次日额度恢复。等待期间可最小化窗口，请保持电脑和程序运行。
 - 平台定时发表仍使用预览时间，错过提交时间时暂停并提示检查。
 
 ## 发布记录、断点续发和已发布去重
 
 - 「上次发布记录」显示当前账号最近一次批次的作品及核验状态。新建或继续队列时，按本地视频指纹跳过已核验发表的作品。
+- 出现「待核对」时，可点击「核对待确认」查询视频号后台。找到唯一匹配后，助手更新本地记录，续发时会跳过该作品。
 - 点击「暂停队列」后，已开始的条目结束即暂停。重新打开程序时，可通过「继续已有队列」恢复原队列及轮间等待。
 
 ## 视频号数据分析与近 7 天播放 Top10

@@ -11,9 +11,9 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 from uuid import uuid4
 
-from patchright.async_api import async_playwright
+from patchright.async_api import TimeoutError as BrowserTimeout, async_playwright
 
-from channels_account_names import _session_identity, name_from_auth_data
+from channels_account_names import _session_identity, embedded_binding, embedded_username, name_from_auth_data, save_new_account, session_username
 from publisher_lock import AccountLock
 from publisher_preferences import write_local_json
 
@@ -22,7 +22,17 @@ CHANNELS_HOME = 'https://channels.weixin.qq.com/platform'
 
 class EmbeddedBrowser:
     def __init__(self, root, account, parent_handle):
-        self.profile = root / '.local/gui/webview2' / hashlib.sha256(account.encode('utf-8')).hexdigest()
+        self.profile = embedded_binding(root, account).parent
+        legacy = embedded_username(root, account)
+        cookie = root / 'cookies' / f'tencent_{account}.json'
+        if legacy and cookie.is_file():
+            try:
+                external, _ = _session_identity(cookie)
+            except (OSError, ValueError, AttributeError, TypeError) as error:
+                raise RuntimeError('无法读取已保存的视频号登录资料。') from error
+            if external and external != legacy:
+                identity = hashlib.sha256(external.encode('utf-8')).hexdigest()
+                self.profile = self.profile.with_name(f'{self.profile.name}-{identity[:24]}')
         self.marker = uuid4().hex
         self.targets = ()
         with socket.socket() as listener:
@@ -109,7 +119,7 @@ class EmbeddedBrowser:
     def account_binding(self):
         return self.profile / 'account.json'
 
-    async def verify_channels(self, page, cookie, *, login=False):
+    async def verify_channels(self, page, cookie, *, login=False, new_alias=None):
         try:
             saved = json.loads(self.account_binding.read_text(encoding='utf-8'))['finder_username']
             if not isinstance(saved, str) or not saved:
@@ -134,28 +144,49 @@ class EmbeddedBrowser:
             return (response.ok and url.scheme == 'https' and url.netloc == 'channels.weixin.qq.com'
                     and url.path == '/cgi-bin/mmfinderassistant-bin/auth/auth_data')
 
-        authenticated = asyncio.get_running_loop().create_future()
+        attempts = 1 if login else 2
+        for attempt in range(attempts):
+            authenticated = asyncio.get_running_loop().create_future()
 
-        async def inspect_auth(response):
-            if is_auth(response) and not authenticated.done():
-                try:
-                    _, username = name_from_auth_data(await response.json())
-                except Exception:
-                    return
-                if username and not authenticated.done():
-                    authenticated.set_result(username)
+            async def inspect_auth(response, result=authenticated):
+                if is_auth(response) and not result.done():
+                    try:
+                        nickname, username = name_from_auth_data(await response.json())
+                    except Exception:
+                        return
+                    if username and not result.done():
+                        result.set_result((nickname, username))
 
-        page.on('response', inspect_auth)
-        try:
-            await page.goto(CHANNELS_HOME, wait_until='domcontentloaded', timeout=30000)
-            username = await asyncio.wait_for(authenticated, timeout=240 if login else 20)
-        except asyncio.TimeoutError as error:
-            raise RuntimeError('无法确认内嵌浏览器已登录视频号。请在「浏览器」页扫码或重试登录检查。') from error
-        finally:
-            page.remove_listener('response', inspect_auth)
+            page.on('response', inspect_auth)
+            try:
+                # A slow resource can delay DOM readiness even after the
+                # account endpoint has responded. Keep the server-side
+                # identity check as the condition for continuing.
+                await page.goto(
+                    CHANNELS_HOME,
+                    wait_until='domcontentloaded' if login else 'commit',
+                    timeout=30000 if login else 60000,
+                )
+                nickname, username = await asyncio.wait_for(authenticated, timeout=240 if login else 45)
+                break
+            except (asyncio.TimeoutError, BrowserTimeout) as error:
+                if attempt + 1 == attempts:
+                    raise RuntimeError('无法确认内嵌浏览器已登录视频号。请在「浏览器」页扫码或重试登录检查。') from error
+            finally:
+                page.remove_listener('response', inspect_auth)
+                authenticated.cancel()
         if expected and username != expected:
             raise RuntimeError('内嵌浏览器登录了其他视频号，请退出后用当前账号扫码。')
-        if login and username != saved:
+        if new_alias is not None:
+            await page.wait_for_function(
+                "username => localStorage.getItem('finder_username') === username",
+                arg=username, timeout=10000,
+            )
+            state = await page.context.storage_state()
+            if session_username(state) != username:
+                raise RuntimeError("无法确认新视频号的登录凭据，未保存新账号。")
+            save_new_account(cookie.parent.parent, new_alias, state, nickname)
+        elif login and username != saved:
             write_local_json(self.account_binding, {'finder_username': username})
         return username
 

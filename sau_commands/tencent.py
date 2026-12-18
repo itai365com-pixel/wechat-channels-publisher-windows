@@ -6,6 +6,11 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from channels_account_names import (
+    _session_identity, embedded_username, read_account_name, remember_account_name, save_new_account, session_username,
+)
+from publisher_preferences import write_local_json
 from conf import BASE_DIR
 from daily_publish_limit import DailyPublishBudget, DailyPublishLimitReached
 from uploader.tencent_uploader.main import (
@@ -36,6 +41,10 @@ def register(platform_parsers):
         action_parser.add_argument("--account", required=True, help="Tencent user-defined account_name")
         if action_name == "login":
             add_runtime_flags(action_parser)
+
+    add_account_parser = tencent_actions.add_parser("add-account", help="Scan and save a separate WeChat Channels account")
+    add_account_parser.add_argument("--account", required=True, help="New local account ID")
+    add_runtime_flags(add_account_parser)
 
     stats_parser = tencent_actions.add_parser('stats', help='Read recent published-video view rankings (read only)')
     stats_parser.add_argument('--account', required=True)
@@ -96,9 +105,32 @@ class TencentVideoUploadRequest:
     description_only: bool = False
 
 
+async def scan_tencent_session(headless):
+    temp = Path(BASE_DIR) / ".local/temp"
+    temp.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="channels-account-", dir=temp) as folder:
+        candidate = Path(folder) / "session.json"
+        result = await tencent_setup(str(candidate), handle=True, return_detail=True, headless=headless)
+        if not result["success"]:
+            raise RuntimeError(result["message"])
+        return json.loads(candidate.read_text(encoding="utf-8")), read_account_name(candidate)
+
+
 async def login_tencent_account(account_name: str, headless: bool = True) -> dict:
     account_file = resolve_account_file("tencent", account_name)
-    return await tencent_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+    expected = embedded_username(Path(BASE_DIR), account_name)
+    if account_file.is_file():
+        username, _ = _session_identity(account_file)
+        expected = username or expected
+        if await tencent_cookie_auth(str(account_file), remember_name=True):
+            return {"success": True, "account_file": str(account_file)}
+
+    state, nickname = await scan_tencent_session(headless)
+    if expected and session_username(state) != expected:
+        raise RuntimeError("扫码登录的是其他视频号，原账号未被替换。请切换账号或使用「添加账号」。")
+    write_local_json(account_file, state)
+    remember_account_name(account_file, nickname, finder_username=expected)
+    return {"success": True, "account_file": str(account_file)}
 
 
 async def check_tencent_account(account_name: str) -> bool:
@@ -159,6 +191,12 @@ async def run(args):
         if not result["success"]:
             raise RuntimeError(result["message"])
         print(f"Tencent/WeChat Channels login flow completed: {result['account_file']}")
+        return 0
+
+    if args.action == "add-account":
+        state, nickname = await scan_tencent_session(args.headless)
+        save_new_account(Path(BASE_DIR), args.account, state, nickname)
+        print("新视频号已扫码登录并单独保存。")
         return 0
 
     if args.action == "check":

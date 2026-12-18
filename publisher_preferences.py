@@ -1,5 +1,6 @@
 """Local publishing preferences; never write to a source table."""
 import json
+import hashlib
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -31,7 +32,12 @@ def _recent_collection_names(values):
     return names
 
 
-def _batch_collection_names(folder):
+def account_workspace_folder(root, account):
+    key = hashlib.sha256(account.strip().casefold().encode("utf-8")).hexdigest()
+    return root / ".local/gui/account-workspaces" / key
+
+
+def _batch_collection_names(folder, account=None):
     def last_updated(path):
         try:
             return path.stat().st_mtime_ns
@@ -44,21 +50,24 @@ def _batch_collection_names(folder):
         except (OSError, ValueError):
             continue
         if isinstance(batch, dict) and isinstance(batch.get('options'), dict):
+            if account is not None and str(batch.get('account', '')).casefold() != account.casefold():
+                continue
             yield batch['options'].get('collection')
 
 
-def load_collection_history(path):
+def load_collection_history(path, *, batch_folder=None, account=None):
     try:
         history = json.loads(path.read_text(encoding='utf-8'))
     except FileNotFoundError:
-        return _recent_collection_names(_batch_collection_names(path.parent / 'batches'))
+        folder = batch_folder if batch_folder is not None else path.parent / 'batches'
+        return _recent_collection_names(_batch_collection_names(folder, account))
     except (OSError, ValueError):
         return []
     return _recent_collection_names(history) if isinstance(history, list) else []
 
 
-def remember_collection_name(path, name):
-    previous = load_collection_history(path)
+def remember_collection_name(path, name, *, batch_folder=None, account=None):
+    previous = load_collection_history(path, batch_folder=batch_folder, account=account)
     history = _recent_collection_names([name, *previous])
     if history != previous or not path.exists():
         write_local_json(path, history)

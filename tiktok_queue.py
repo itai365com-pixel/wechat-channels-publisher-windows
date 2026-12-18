@@ -20,7 +20,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
 HEADERS = ("视频文件名", "TikTok 文案", "话题", "曼谷发布时间")
 COLUMN_NAMES = (
     (HEADERS[0], "视频文件", "文件名", "视频", "视频名称", "视频编号", "文件编号", "filename", "video filename", "video file name", "file", "video"),
-    (HEADERS[1], "tiktok文案", "文案", "文案内容", "视频文案", "中文文案", "中文内容", "中文简介", "中文标题", "泰文内容", "泰文文案", "caption", "description", "content", "thai caption", "thai copy", "chinese caption", "chinese copy"),
+    (HEADERS[1].casefold(), "tiktok文案", "文案", "文案内容", "视频文案", "中文文案", "中文内容", "中文简介", "中文标题", "泰文内容", "泰文文案", "caption", "description", "content", "thai caption", "thai copy", "chinese caption", "chinese copy"),
     (HEADERS[2], "标签", "话题标签", "主题标签", "hashtags", "hash tags", "hashtag", "tag"),
     (HEADERS[3], "发布时间", "排期时间", "曼谷时间", "发布时间（曼谷）", "schedule", "scheduled at"),
 )

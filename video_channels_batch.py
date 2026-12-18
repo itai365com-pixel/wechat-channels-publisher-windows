@@ -1,10 +1,12 @@
 """Batch desktop publisher using the installed SAU CLI and spreadsheet copy."""
 from collections import OrderedDict
-from datetime import datetime
+from datetime import datetime, timedelta
 import asyncio
 import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -14,15 +16,18 @@ from batch_table import description_with_tags
 from batch_preview import read_batch_preview
 from daily_publish_limit import BANGKOK, SUBMIT_PHASES
 from channels_first_comments import FirstCommentQueue, FirstCommentWindow
-from publisher_preferences import first_directory, load_batch_paths, remember_batch_paths
+from channels_account_names import ADD_ACCOUNT_ACTION, saved_account_aliases
+from publisher_lock import AccountLock
+from publisher_preferences import account_workspace_folder, first_directory, load_batch_paths, remember_batch_paths, write_local_json
 from video_channels_gui import Publisher, ROOT
-from publisher_options import OptionsPanel, options_summary, planned_times, scrollable_panel, initialize_desktop_app, short_title_issues, normalize_short_title
+from publisher_options import TIME_FORMAT, OptionsPanel, options_summary, planned_times, scrollable_panel, initialize_desktop_app, short_title_issues, normalize_short_title
 
 DEFAULT_FOLDER = Path.home() / "Videos"
 BATCH_DIR = ROOT / ".local" / "gui" / "batches"
 LOG_DIR = ROOT / ".local" / "gui" / "logs"
 PATH_PREFS = ROOT / ".local" / "gui" / "batch-paths.json"
 FIRST_COMMENT_DIR = ROOT / ".local" / "gui" / "first-comments"
+REVIEW_PUBLICATION_ACTION = "核对待确认"
 
 
 def failed_before_submit(log_path):
@@ -89,7 +94,7 @@ def previous_completion(history, file, digest, key):
     exact = [history.get(('video', digest)), history.get(('fingerprint', key))]
     path_match = history.get(('path', str(Path(file).resolve()).casefold()))
     if any(match and not match['confirmed'] for match in [*exact, path_match]):
-        raise ValueError(f'{Path(file).name} 有发布结果待核对，请先确认视频号后台记录。')
+        raise ValueError(f'{Path(file).name} 有发布结果待核对。请点击「{REVIEW_PUBLICATION_ACTION}」查询后台；核验成功后，继续原队列即可跳过该条。')
     confirmed = next((match for match in exact if match), None)
     if not confirmed and path_match:
         raise ValueError(f'{Path(file).name} 的路径已有发布记录，但无法确认是同一文件，请先核对。')
@@ -133,11 +138,14 @@ def last_publish_batch(account):
 
 
 class BatchPublisher(Publisher):
-    def __init__(self, root, *, auto_preview=True):
-        self.path_prefs = load_batch_paths(PATH_PREFS)
-        self.folder = tk.StringVar(root, value=self.path_prefs.get("folder", str(DEFAULT_FOLDER)))
-        self.table_path = tk.StringVar(root, value=self.path_prefs.get("table", ""))
-        self.sheet = tk.StringVar(root, value=self.path_prefs.get("sheet", ""))
+    def __init__(self, root, *, auto_preview=True, fixed_account=None):
+        self.workspace_alias = None
+        self.restoring_workspace = False
+        self.workspace_processes = {}
+        self.path_prefs = {}
+        self.folder = tk.StringVar(root, value=str(DEFAULT_FOLDER))
+        self.table_path = tk.StringVar(root, value="")
+        self.sheet = tk.StringVar(root, value="")
         self.first_comment_window = None
         self.start_number = tk.StringVar(root, value="")
         self.count = tk.StringVar(root, value="")
@@ -164,8 +172,7 @@ class BatchPublisher(Publisher):
         self.embedded_account = None
         self.task_browser = None
         self.use_embedded_browser = tk.BooleanVar(root, value=False)
-        super().__init__(root)
-        root.title("视频号批量发布助手 v1.12.25")
+        super().__init__(root, fixed_account=fixed_account)
         root.geometry(f"{min(1420, root.winfo_screenwidth() - 100)}x{min(960, root.winfo_screenheight() - 100)}")
         root.minsize(1060, 850)
         if auto_preview:
@@ -179,8 +186,11 @@ class BatchPublisher(Publisher):
         style = ttk.Style(self.root)
         style.configure("Platform.Toolbutton", padding=(13, 2), font=("Microsoft YaHei UI", 10))
         style.map("Platform.Toolbutton", background=[("selected", "#d6e9df"), ("active", "#e8f2ed")])
-        for value, label in (("wechat", "视频号"), ("tiktok", "TikTok"), ("youtube", "YouTube"),
-                             ("dual", "多平台发布"), ("browser", "浏览器"), ("official", "微信公众号")):
+        platforms = (("wechat", "视频号"), ("browser", "浏览器")) if self.fixed_account else (
+            ("wechat", "视频号"), ("tiktok", "TikTok"), ("youtube", "YouTube"),
+            ("dual", "多平台发布"), ("browser", "浏览器"), ("official", "微信公众号"),
+        )
+        for value, label in platforms:
             ttk.Radiobutton(switch, text=label, value=value, variable=self.platform,
                             style="Platform.Toolbutton", command=self.switch_platform).pack(side="left", padx=(0, 6))
         self.browser_mode = ttk.Checkbutton(switch, text="使用内嵌浏览器发布（视频号）",
@@ -201,15 +211,19 @@ class BatchPublisher(Publisher):
         heading.grid(row=0, column=0, columnspan=3, sticky='ew', pady=(0, 10))
         heading.columnconfigure(1, weight=1)
         ttk.Label(heading, text="视频号批量发布", style="Heading.TLabel").grid(row=0, column=0, sticky='w')
-        ttk.Label(heading, text="单账号每日最多 30 条 · 单标签顺序发布 · 间隔 3–5 分钟随机", style="Muted.TLabel").grid(row=0, column=1, sticky='w', padx=(14, 8))
+        ttk.Label(heading, text="单账号每日最多 120 条 · 单标签顺序发布 · 间隔 5–10 分钟随机", style="Muted.TLabel").grid(row=0, column=1, sticky='w', padx=(14, 8))
         ttk.Button(heading, text='词映官网', command=self.open_wordmotion).grid(row=0, column=2, sticky='e')
         accounts = ttk.Frame(panel)
         accounts.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 5))
         ttk.Label(accounts, text="视频号账号", style="Field.TLabel").pack(side="left", padx=(0, 12))
-        self.account_box = ttk.Combobox(accounts, textvariable=self.account_display, state="readonly", width=20)
+        self.account_box = ttk.Combobox(accounts, textvariable=self.account_display,
+                                        state="disabled" if self.fixed_account else "readonly", width=20)
         self.account_box.pack(side="left")
         self.account_box.bind("<<ComboboxSelected>>", self.select_account)
-        for text, callback in (("检查登录", self.check_login), ("扫码登录", self.login)):
+        account_actions = [("检查登录", self.check_login), ("扫码登录", self.login)]
+        if not self.fixed_account:
+            account_actions.extend(((ADD_ACCOUNT_ACTION, self.add_account), ("打开独立窗口", self.open_account_workspace)))
+        for text, callback in account_actions:
             button = ttk.Button(accounts, text=text, command=callback)
             button.pack(side="left", padx=(10, 0))
             self.controls.append(button)
@@ -283,7 +297,7 @@ class BatchPublisher(Publisher):
         first_video_button = ttk.Button(first_video_row, text="选择…", command=self.choose_first_match_video)
         first_video_button.grid(row=0, column=2, padx=(8, 0))
         self.controls.extend([first_video_entry, first_video_button])
-        self.first_match_video.trace_add("write", lambda *_: self.preview())
+        self.first_match_video.trace_add("write", lambda *_: None if self.restoring_workspace else self.preview())
         ttk.Label(panel, textvariable=self.summary, style="Muted.TLabel").grid(row=8, column=0, columnspan=3, sticky="w", pady=(0, 7))
 
         columns = ("number", "file", "short_title", "desc", "when", "status")
@@ -323,6 +337,9 @@ class BatchPublisher(Publisher):
         history = ttk.Button(actions, text="上次发布记录", command=self.show_last_publish)
         history.pack(side="left", padx=(10, 0))
         self.controls.append(history)
+        review = ttk.Button(actions, text=REVIEW_PUBLICATION_ACTION, command=self.review_latest_publication)
+        review.pack(side="left", padx=(10, 0))
+        self.controls.append(review)
         publish = ttk.Button(actions, text="开始批量发布", style="Publish.TButton", command=lambda: self.publish_batch(False))
         publish.pack(side="right", padx=(10, 0))
         self.options.scheduled.trace_add("write", lambda *_: publish.configure(text="批量提交定时发表" if self.options.scheduled.get() else "开始批量发布"))
@@ -404,6 +421,131 @@ class BatchPublisher(Publisher):
             self.embedded_browser.close()
             self.embedded_browser = None
             self.embedded_account = None
+        account = self.account.get()
+        if account != self.workspace_alias:
+            if self.workspace_alias is not None:
+                self.remember_workspace()
+            self.load_workspace(account)
+        name = self.account_display.get()
+        title = "视频号批量发布助手 v1.12.30"
+        self.root.title(f"{title} · {name}" if self.fixed_account else title)
+
+    def select_account(self, event=None):
+        previous = self.account.get()
+        super().select_account(event)
+        if self.account.get() != previous and self.table_path.get().strip():
+            self.preview()
+
+    def load_workspace(self, account):
+        self.cancel_preview()
+        self.workspace_alias = account
+        folder = account_workspace_folder(ROOT, account)
+        self.workspace_paths = folder / "paths.json"
+        self.workspace_settings = folder / "form.json"
+        self.path_prefs = load_batch_paths(self.workspace_paths)
+        legacy_options = {}
+        if not self.workspace_paths.exists() and account == "creator":
+            if len(saved_account_aliases(ROOT)) <= 1:
+                self.path_prefs = load_batch_paths(PATH_PREFS)
+            else:
+                # Before workspaces, the shared paths could combine files from two accounts.
+                try:
+                    last = last_publish_batch(account)
+                except (OSError, ValueError, TypeError, AttributeError) as exc:
+                    self.append_log(f"无法恢复旧账号的录入设置：{exc}\n")
+                    last = None
+                if last:
+                    _, _, record = last
+                    source = record.get("source", "")
+                    self.path_prefs = {
+                        "folder": str(Path(record["items"][0]["file"]).parent),
+                        "table": source,
+                        "sheet": record.get("sheet", ""),
+                        "table_dir": str(Path(source).parent) if source else "",
+                    }
+                    legacy_options = dict(record.get("options") or {})
+                    legacy_options["interval"] = str(legacy_options.get("interval", "1"))
+        try:
+            values = json.loads(self.workspace_settings.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            values = legacy_options
+        except (OSError, ValueError):
+            values = {}
+        if not isinstance(values, dict):
+            values = {}
+        self.preview_config = self.manifest_config = self.manifest_path = self.manifest = None
+        self.last_preview_context = self.last_preview_selection = self.batch_results = None
+        self.items = []
+        self.tree.delete(*self.tree.get_children())
+        self.detail.configure(state="normal")
+        self.detail.delete("1.0", "end")
+        self.detail.configure(state="disabled")
+        self.restoring_workspace = True
+        try:
+            self.folder.set(self.path_prefs.get("folder", str(DEFAULT_FOLDER)))
+            self.table_path.set(self.path_prefs.get("table", ""))
+            self.sheet.set(self.path_prefs.get("sheet", ""))
+            self.sheet_box["values"] = (self.sheet.get(),) if self.sheet.get() else ()
+            self.series_box["values"] = ("自动识别",)
+            for key, default in (("series", "自动识别"), ("start_number", ""), ("count", ""),
+                                 ("filenames", ""), ("first_match_video", "")):
+                value = values.get(key)
+                getattr(self, key).set(value if isinstance(value, str) else default)
+            self.options.collection_history_path = (ROOT / ".local/gui/collection-history.json" if account == "creator"
+                                                    else folder / "collection-history.json")
+            self.options.collection_history_scope = {"batch_folder": BATCH_DIR, "account": account}
+            first_time = (datetime.now(BANGKOK) + timedelta(hours=3)).strftime(TIME_FORMAT)
+            for key, field, default in (("collection", self.options.collection, ""),
+                                        ("content_label", self.options.label, "不设置"),
+                                        ("first_time", self.options.first, first_time),
+                                        ("interval", self.options.interval, "1")):
+                value = values.get(key)
+                value = value if isinstance(value, str) else default
+                if key == "collection":
+                    self.options.set_collection(value)
+                else:
+                    field.set(value or default)
+            self.options.original.set(values.get("declare_original") is True)
+            self.options.scheduled.set(values.get("scheduled") is True)
+            self.use_embedded_browser.set(values.get("embedded") is True)
+        finally:
+            self.restoring_workspace = False
+        self.summary.set("请先读取文案表，预览当前账号要发布的视频。")
+        self.status.set("当前账号的录入设置已载入")
+
+    def remember_workspace(self):
+        self.options.remember_collection()
+        self.remember_paths()
+        values = {
+            key: getattr(self, key).get()
+            for key in ("series", "start_number", "count", "filenames", "first_match_video")
+        }
+        values.update(self.options.snapshot(), embedded=self.use_embedded_browser.get())
+        values["interval"] = str(values["interval"])
+        try:
+            write_local_json(self.workspace_settings, values)
+        except OSError as exc:
+            self.append_log(f"无法保存当前账号的录入设置：{exc}\n")
+
+    def open_account_workspace(self):
+        account = self.account.get()
+        if self.busy or account not in saved_account_aliases(ROOT):
+            self.status.set("请先登录要打开独立窗口的视频号")
+            return
+        process = self.workspace_processes.get(account)
+        if process is not None and process.poll() is None:
+            self.status.set("该账号的独立窗口已经打开，可从任务栏切换")
+            return
+        self.remember_workspace()
+        python = ROOT / "runtime/pythonw.exe"
+        command = ([str(python), "-I", "-B", str(ROOT / "desktop_launcher.pyw")] if python.is_file()
+                   else [sys.executable, str(ROOT / "video_channels_batch.py")])
+        try:
+            self.workspace_processes[account] = subprocess.Popen(
+                [*command, "--channel-account", account], cwd=ROOT,
+            )
+        except OSError as exc:
+            messagebox.showerror("无法打开独立窗口", str(exc), parent=self.root)
 
     def open_browser_login(self):
         if not self.busy:
@@ -429,7 +571,7 @@ class BatchPublisher(Publisher):
             return False
         self.task_browser = None
         use_embedded = action == "内嵌扫码登录" or (self.use_embedded_browser.get() and action in {
-            "检查登录", "扫码登录", "批量发布", "批量保存草稿", "批量定时发表",
+            "检查登录", "扫码登录", ADD_ACCOUNT_ACTION, "批量发布", "批量保存草稿", "批量定时发表",
         })
         if use_embedded:
             try:
@@ -453,7 +595,7 @@ class BatchPublisher(Publisher):
 
     def remember_paths(self):
         try:
-            self.path_prefs = remember_batch_paths(PATH_PREFS, self.folder.get().strip(), self.table_path.get().strip(), self.sheet.get())
+            self.path_prefs = remember_batch_paths(self.workspace_paths, self.folder.get().strip(), self.table_path.get().strip(), self.sheet.get())
         except OSError as exc:
             self.append_log(f"无法保存上次使用的路径：{exc}\n")
 
@@ -580,7 +722,7 @@ class BatchPublisher(Publisher):
             invalid = item["decode_error"] or item["status"] == "短标题需修改"
             self.tree.insert("", "end", iid=str(index), values=values, tags=("invalid",) if invalid else ())
         if result.renamed_titles:
-            self.append_log("短标题中的逗号已替换为空格：" + "、".join(result.renamed_titles[:10]) + "。\n")
+            self.append_log("短标题中的逗号或间隔号已替换为空格：" + "、".join(result.renamed_titles[:10]) + "。\n")
         order = "按指定文件顺序" if result.selection[2].strip() else "按文件名自然排序"
         prefix = result.context[-1] if result.context else None
         if self.first_match_video.get():
@@ -672,9 +814,10 @@ class BatchPublisher(Publisher):
         if not self.items:
             raise ValueError("请在视频号页读取文案表。")
         config = self.current_config()
-        loaded = (getattr(self, "manifest", None) and self.items is self.manifest["items"]
-                  and self.account.get() == self.manifest["account"]
-                  and config == self.manifest_config)
+        queue_loaded = getattr(self, "manifest", None) and self.items is self.manifest["items"]
+        if queue_loaded and self.account.get() != self.manifest["account"]:
+            raise ValueError("已载入队列属于另一个视频号。请切回原账号，或为当前账号重新读取文案表。")
+        loaded = queue_loaded and config == self.manifest_config
         if allow_resume and loaded and not self.manifest.get("draft"):
             return "resume"
         if config != self.preview_config:
@@ -732,7 +875,7 @@ class BatchPublisher(Publisher):
         if skipped:
             question += f"\n已核验的 {len(skipped)} 条会跳过。"
         if not draft and jobs:
-            question += "\n单账号每天最多发表 30 条，使用 1 个浏览器标签顺序发布；立即发布的每条视频核验成功后随机等待 3–5 分钟再继续。定时发表按表格时间执行。达到每日额度后自动等到曼谷次日额度恢复。"
+            question += "\n单账号每天最多发表 120 条，使用 1 个浏览器标签顺序发布；立即发布的每条视频核验成功后随机等待 5–10 分钟再继续。定时发表按表格时间执行。达到每日额度后自动等到曼谷次日额度恢复。"
             if schedules[0]:
                 question += "\n等待后如已来不及提交定时发表，队列会暂停。"
         return action, record, None, question, len(jobs)
@@ -788,6 +931,21 @@ class BatchPublisher(Publisher):
         temp = self.manifest_path.with_suffix(".tmp")
         temp.write_text(json.dumps(self.manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         temp.replace(self.manifest_path)
+
+    def review_latest_publication(self):
+        if self.busy:
+            return
+        from channels_publish_review import latest_pending_review
+
+        try:
+            target = latest_pending_review(BATCH_DIR, self.account.get())
+            if not target:
+                messagebox.showinfo(REVIEW_PUBLICATION_ACTION, "当前视频号没有提交后待核对的作品。", parent=self.root)
+                return
+            self.publication_review_path, file = target
+            self.start([str(self.publication_review_path), file], REVIEW_PUBLICATION_ACTION)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(REVIEW_PUBLICATION_ACTION, str(exc), parent=self.root)
 
     def show_first_comments(self):
         try:
@@ -858,6 +1016,8 @@ class BatchPublisher(Publisher):
         try:
             path = Path(path).resolve()
             record = json.loads(path.read_text(encoding='utf-8'))
+            if self.fixed_account and record['account'] != self.fixed_account:
+                raise ValueError('这份队列属于另一个视频号，请在对应的账号窗口打开。')
             from channels_parallel import ParallelPublisher
             # Read-only checks before opening browsers or rewriting a receipt.
             checker = ParallelPublisher(path, record=record)
@@ -868,16 +1028,16 @@ class BatchPublisher(Publisher):
                 completed = sum(row.get('status') in FINISHED_ITEMS for row in record['items'])
                 display_name = self.account_names.get(record["account"], record["account"])
                 question = f'账号：{display_name}\n已完成 {completed} 条，将跳过。\n继续未完成 {len(jobs)} 条。\n\n' + options_summary(record['options'])
-                question += '\n\n最多使用 2 个标签上传，按额度和队列中保存的时间继续。确认继续？'
+                question += '\n\n使用 1 个浏览器标签，按额度和队列中保存的时间继续。确认继续？'
                 question += self.browser_confirmation()
                 if not messagebox.askyesno('继续已有队列', question, parent=self.root):
                     return
             self.cancel_preview()
             self.preview_config = None
-            self.manifest_path, self.manifest = path, record
-            record['parallel_tabs'] = 1
             self.account.set(record['account'])
             self.refresh_account_status()
+            self.manifest_path, self.manifest = path, record
+            record['parallel_tabs'] = 1
             self.folder.set(str(Path(record['items'][0]['file']).parent))
             self.table_path.set(record.get('source', ''))
             self.sheet.set(record.get('sheet', ''))
@@ -917,11 +1077,27 @@ class BatchPublisher(Publisher):
             messagebox.showerror('无法继续队列', str(exc), parent=self.root)
 
     def run_cli(self, arguments, action):
-        if self.task_browser and action in {"内嵌扫码登录", "扫码登录", "检查登录"}:
+        if action == REVIEW_PUBLICATION_ACTION:
+            from channels_publish_review import review_publication
+
+            path, file = arguments
+            code = 1
+            try:
+                asyncio.run(review_publication(ROOT, path, file, self.account.get(), acquire_lock=False))
+                code = 0
+                self.events.put(("log", f"{Path(file).name} 已在视频号后台核验，原队列已补记。\n"))
+            except Exception as exc:
+                self.events.put(("log", f"后台核对未完成：{exc}\n"))
+            self.events.put(("done", (code, None, action)))
+            return
+        if self.task_browser and action in {"内嵌扫码登录", "扫码登录", "检查登录", ADD_ACCOUNT_ACTION}:
             async def verify():
                 cookie = ROOT / "cookies" / f"tencent_{self.embedded_account}.json"
                 async with self.task_browser.pages() as pages:
-                    await self.task_browser.verify_channels(pages[0], cookie, login=action != "检查登录")
+                    await self.task_browser.verify_channels(
+                        pages[0], cookie, login=action != "检查登录",
+                        new_alias=self.embedded_account if action == ADD_ACCOUNT_ACTION else None,
+                    )
             code = 1
             try:
                 asyncio.run(verify())
@@ -991,8 +1167,25 @@ class BatchPublisher(Publisher):
         if self.task_browser and action in {"扫码登录", "内嵌扫码登录", "检查登录"} and not code:
             self.status.set("内嵌浏览器登录已核验")
             self.login_status.set("内嵌浏览器登录有效 · 可以发布视频")
+        if action == ADD_ACCOUNT_ACTION and self.task_browser and not code:
+            self.use_embedded_browser.set(True)
+            self.remember_workspace()
+        if action == ADD_ACCOUNT_ACTION and self.task_browser and self.platform.get() == "browser":
+            self.platform.set("wechat")
+            self.switch_platform()
         self.sheet_box.configure(state="readonly")
         self.series_box.configure(state='readonly')
+        if action == REVIEW_PUBLICATION_ACTION:
+            if code:
+                self.status.set("后台仍未确认 · 已保留待核对状态，请查看下方日志")
+            else:
+                path = self.publication_review_path
+                if self.manifest_path == path:
+                    record = json.loads(path.read_bytes())
+                    for index, row in enumerate(record["items"]):
+                        if self.tree.exists(str(index)) and row.get("status") == "completed":
+                            self.tree.set(str(index), "status", "已发表，后台已核验")
+                self.status.set("后台核对完成 · 可用「继续已有队列」处理剩余作品")
         if action in {"批量发布", "批量保存草稿", "批量定时发表"}:
             self.stop_button.configure(state="disabled")
             self.sheet_box.configure(state="readonly")
@@ -1015,6 +1208,7 @@ class BatchPublisher(Publisher):
             messagebox.showinfo("YouTube 正在暂停", "请等当前操作返回，再关闭发布助手。", parent=self.root)
             return
         if not self.busy:
+            self.remember_workspace()
             self.cancel_preview()
             if self.embedded_browser:
                 self.embedded_browser.close()
@@ -1030,12 +1224,29 @@ if __name__ == "__main__":
     entry = parser.add_mutually_exclusive_group()
     entry.add_argument('--resume', type=Path)
     entry.add_argument('--inspect', type=Path)
+    entry.add_argument('--channel-account')
     args = parser.parse_args()
     initialize_desktop_app()
     root = tk.Tk()
-    app = BatchPublisher(root, auto_preview=not (args.resume or args.inspect))
-    if args.resume:
-        root.after(400, lambda: app.resume_batch(args.resume))
-    elif args.inspect:
-        root.after(400, lambda: app.resume_batch(args.inspect, auto_start=False))
-    root.mainloop()
+    workspace_lock = None
+    if args.channel_account:
+        if args.channel_account not in saved_account_aliases(ROOT):
+            messagebox.showerror("无法打开独立窗口", "没有找到这个视频号的本机登录记录。", parent=root)
+            root.destroy()
+            sys.exit(1)
+        try:
+            workspace_lock = AccountLock(ROOT / ".local/gui/account-workspaces/locks", args.channel_account).acquire()
+        except RuntimeError:
+            messagebox.showinfo("独立窗口已打开", "这个视频号已有一个独立窗口，可从任务栏切换。", parent=root)
+            root.destroy()
+            sys.exit(0)
+    try:
+        app = BatchPublisher(root, auto_preview=not (args.resume or args.inspect), fixed_account=args.channel_account)
+        if args.resume:
+            root.after(400, lambda: app.resume_batch(args.resume))
+        elif args.inspect:
+            root.after(400, lambda: app.resume_batch(args.inspect, auto_start=False))
+        root.mainloop()
+    finally:
+        if workspace_lock:
+            workspace_lock.release()

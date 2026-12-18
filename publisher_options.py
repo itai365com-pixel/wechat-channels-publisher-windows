@@ -10,11 +10,12 @@ from publisher_preferences import load_collection_history, remember_collection_n
 BANGKOK = timezone(timedelta(hours=7), "Asia/Bangkok")
 TIME_FORMAT = "%Y-%m-%d %H:%M"
 COLLECTION_HISTORY = Path(__file__).resolve().parent / ".local" / "gui" / "collection-history.json"
+SHORT_TITLE_SEPARATORS = str.maketrans({",": " ", "，": " ", "·": " "})
 
 
 def normalize_short_title(value):
-    """Apply the platform's comma-to-space guidance to a short title."""
-    return value.replace(",", " ").replace("，", " ").strip()
+    """Replace unsupported separators in the short title with spaces."""
+    return value.translate(SHORT_TITLE_SEPARATORS).strip()
 
 
 def short_title_issues(value):
@@ -25,6 +26,8 @@ def short_title_issues(value):
         issues.append("视频号当前不接受短标题字符 ə，请改成文字说明")
     if "," in value or "，" in value:
         issues.append("视频号短标题不接受逗号，请替换为空格")
+    if "·" in value:
+        issues.append("视频号短标题不接受间隔号 ·，请替换为空格")
     return issues
 
 
@@ -107,6 +110,8 @@ class OptionsPanel(ttk.LabelFrame):
     def __init__(self, parent, batch=False):
         super().__init__(parent, text="发布设置", padding=(8, 5))
         self.collection = tk.StringVar(self)
+        self.collection_history_path = COLLECTION_HISTORY
+        self.collection_history_scope = {}
         self._saved_collection = ""
         self.original = tk.BooleanVar(self, value=False)
         self.label = tk.StringVar(self, value="不设置")
@@ -148,7 +153,7 @@ class OptionsPanel(ttk.LabelFrame):
         self.toggle_schedule()
 
     def refresh_collection_history(self):
-        self.collection_box.configure(values=load_collection_history(COLLECTION_HISTORY))
+        self.collection_box.configure(values=load_collection_history(self.collection_history_path, **self.collection_history_scope))
 
     def set_collection(self, value):
         """Restore the queue's collection without recording it as a new edit."""
@@ -160,7 +165,7 @@ class OptionsPanel(ttk.LabelFrame):
         if not name or name == self._saved_collection:
             return
         try:
-            history = remember_collection_name(COLLECTION_HISTORY, name)
+            history = remember_collection_name(self.collection_history_path, name, **self.collection_history_scope)
         except OSError:
             logging.getLogger(__name__).warning("无法保存合集历史", exc_info=True)
             return
