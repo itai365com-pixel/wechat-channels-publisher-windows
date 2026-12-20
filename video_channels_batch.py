@@ -427,7 +427,7 @@ class BatchPublisher(Publisher):
                 self.remember_workspace()
             self.load_workspace(account)
         name = self.account_display.get()
-        title = "视频号批量发布助手 v1.12.30"
+        title = "视频号批量发布助手 v1.12.31"
         self.root.title(f"{title} · {name}" if self.fixed_account else title)
 
     def select_account(self, event=None):
@@ -722,7 +722,7 @@ class BatchPublisher(Publisher):
             invalid = item["decode_error"] or item["status"] == "短标题需修改"
             self.tree.insert("", "end", iid=str(index), values=values, tags=("invalid",) if invalid else ())
         if result.renamed_titles:
-            self.append_log("短标题中的逗号或间隔号已替换为空格：" + "、".join(result.renamed_titles[:10]) + "。\n")
+            self.append_log("短标题已自动规范化或精简：" + "、".join(result.renamed_titles[:10]) + "。\n")
         order = "按指定文件顺序" if result.selection[2].strip() else "按文件名自然排序"
         prefix = result.context[-1] if result.context else None
         if self.first_match_video.get():
@@ -1151,6 +1151,12 @@ class BatchPublisher(Publisher):
             return
         if kind == 'batch_wait' and not self.stop_requested.is_set():
             self.status.set(payload)
+        if kind == 'batch_title':
+            index, title = payload
+            self.tree.set(str(index), 'short_title', title)
+            if self.tree.selection() == (str(index),):
+                self.show_detail()
+            return
         if kind == "batch_row":
             index, label, status = payload
             self.tree.set(str(index), "status", label)

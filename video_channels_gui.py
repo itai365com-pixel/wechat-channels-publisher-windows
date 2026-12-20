@@ -44,7 +44,7 @@ class Publisher:
         self.login_status = tk.StringVar(value="")
         self.quota_status = tk.StringVar(value="单账号每日最多 120 条（曼谷时间）· 单标签顺序发布 · 每条间隔随机 5–10 分钟")
         self.controls: list = []
-        root.title("视频号发布助手 v1.12.30")
+        root.title("视频号发布助手 v1.12.31")
         icon = ROOT / "assets" / "publisher-mark.ico"
         if sys.platform == "win32" and icon.is_file():
             root.iconbitmap(default=str(icon))

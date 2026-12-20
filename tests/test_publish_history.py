@@ -128,3 +128,52 @@ class PublishHistoryTests(unittest.IsolatedAsyncioTestCase):
         item['fingerprint'] = fingerprint(item, 'demo', False)
         path = self.manifest('old-title', [item])
         self.assertEqual(ParallelPublisher(path).preflight(), [])
+
+    def test_resume_shortens_long_title_and_preserves_original_receipts(self):
+        title = '泰国卫生用品与无纺布厂原料采购清单'
+        expected = '泰国卫生用品与无纺布厂原料采购'
+        self.assertEqual(normalize_short_title(title), expected)
+        self.assertEqual(normalize_short_title('示' * 15 + '𠀀' + '例'), '示' * 15)
+        receipt = self.receipt()
+        item = {**self.fresh, 'short_title': title, 'status': 'failed_before_submit', 'phase': 'preparing'}
+        item['fingerprint'] = fingerprint(item, 'demo', False)
+        path = self.manifest('long-title', [receipt, item])
+        before = path.read_bytes()
+        runner = ParallelPublisher(path)
+        with patch('channels_parallel.TencentVideo.validate_video_file'):
+            self.assertEqual(len(runner.preflight()), 1)
+            self.assertEqual(path.read_bytes(), before)
+            repaired, = runner.preflight(reconcile=True)
+            self.assertEqual(runner.preflight(reconcile=True), [repaired])
+        saved = json.loads(path.read_bytes())
+        self.assertEqual(saved['items'][0], receipt)
+        self.assertEqual(repaired['short_title'], expected)
+        self.assertEqual(repaired['short_title_before_optimization'], title)
+        self.assertEqual(repaired['desc'], item['desc'])
+        self.assertEqual(repaired['fingerprint'], fingerprint(repaired, 'demo', False))
+
+    def test_resume_does_not_change_title_when_submission_is_uncertain(self):
+        item = {**self.fresh, 'short_title': '超长题目' * 5, 'status': 'failed_before_submit',
+                'previous_attempts': [{'submit_clicked_at': '2026-05-12T10:00:00+07:00'}]}
+        item['fingerprint'] = fingerprint(item, 'demo', False)
+        path = self.manifest('submitted-title', [item])
+        before = path.read_bytes()
+        with self.assertRaisesRegex(ValueError, '历史提交凭据'):
+            ParallelPublisher(path).preflight(reconcile=True)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_resume_normalizes_decimal_points_in_short_title_only(self):
+        title = '泰国进口油漆 中国货仅18.6%'
+        expected = '泰国进口油漆 中国货仅18点6%'
+        self.assertEqual(normalize_short_title(title), expected)
+        self.assertEqual(normalize_short_title('泰国花5．9亿美元买废纸'), '泰国花5点9亿美元买废纸')
+        caption = '中国占18.6%，另有5.9亿美元。#泰国产业'
+        row = {**self.fresh, 'short_title': title, 'status': 'failed_before_submit',
+               'phase': 'preparing', 'publish_desc': caption}
+        row['fingerprint'] = fingerprint(row, 'demo', False)
+        path = self.manifest('decimal-title', [row])
+        with patch('channels_parallel.TencentVideo.validate_video_file'):
+            fixed, = ParallelPublisher(path).preflight(reconcile=True)
+        self.assertEqual(fixed['short_title'], expected)
+        self.assertEqual(fixed['publish_desc'], caption)
+        self.assertEqual(fixed['fingerprint'], fingerprint(fixed, 'demo', False))

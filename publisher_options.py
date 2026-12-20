@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
+import re
 import tkinter as tk
 from tkinter import ttk
 
@@ -11,11 +12,28 @@ BANGKOK = timezone(timedelta(hours=7), "Asia/Bangkok")
 TIME_FORMAT = "%Y-%m-%d %H:%M"
 COLLECTION_HISTORY = Path(__file__).resolve().parent / ".local" / "gui" / "collection-history.json"
 SHORT_TITLE_SEPARATORS = str.maketrans({",": " ", "，": " ", "·": " "})
+SHORT_TITLE_MAX_LENGTH = 16
+SHORT_TITLE_DECIMAL_POINT = re.compile(r"(?<=\d)[.．](?=\d)")
+
+
+def optimize_short_title(value):
+    """Spell out decimal points and keep the subject within the web form's limit."""
+    value = SHORT_TITLE_DECIMAL_POINT.sub("点", value)
+    if sum(2 if ord(char) > 0xFFFF else 1 for char in value) <= SHORT_TITLE_MAX_LENGTH:
+        return value
+    if value.endswith("采购清单"):
+        value = value.removesuffix("清单")
+    remaining = SHORT_TITLE_MAX_LENGTH
+    for index, char in enumerate(value):
+        remaining -= 2 if ord(char) > 0xFFFF else 1
+        if remaining < 0:
+            return value[:index].rstrip()
+    return value
 
 
 def normalize_short_title(value):
-    """Replace unsupported separators in the short title with spaces."""
-    return value.translate(SHORT_TITLE_SEPARATORS).strip()
+    """Replace unsupported separators and shorten titles before publishing."""
+    return optimize_short_title(value.translate(SHORT_TITLE_SEPARATORS).strip())
 
 
 def short_title_issues(value):

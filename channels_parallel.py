@@ -15,7 +15,7 @@ from conf import BASE_DIR
 from patchright.async_api import async_playwright
 from loguru import logger
 from publisher_lock import AccountLock
-from publisher_options import cli_schedule, short_title_issues
+from publisher_options import cli_schedule, optimize_short_title, short_title_issues
 from batch_table import description_with_tags
 from daily_publish_limit import BANGKOK, DailyPublishBudget, PublishLimitReached, SUBMIT_PHASES
 from uploader.tencent_uploader.main import (
@@ -214,6 +214,7 @@ class ParallelPublisher:
         files = set()
         digests = set()
         matches = []
+        title_changes = []
         account = self.record['account']
         draft = bool(self.record.get('draft'))
         directories = dict.fromkeys((self.root / '.local/gui/batches', self.path.parent))
@@ -239,20 +240,34 @@ class ParallelPublisher:
             if previous:
                 matches.append((row, previous))
                 continue
-            issues = short_title_issues(row.get('short_title') or row['title'])
+            title = row.get('short_title') or row['title']
+            issues = short_title_issues(title)
             if issues:
                 raise ValueError(f'{Path(file).name} 短标题需修改：' + '；'.join(issues))
+            optimized = optimize_short_title(title)
+            if optimized != title:
+                if any(attempt.get('submit_clicked_at') or attempt.get('quota_reservation')
+                       for attempt in (row, *row.get('previous_attempts', []))):
+                    raise ValueError(f'{Path(file).name} 有历史提交凭据，请先核对结果再修改短标题。')
+                new_key = fingerprint({**row, 'short_title': optimized}, account, draft, digest=digest)
+                title_changes.append((row, title, optimized, new_key))
             if digest in digests:
                 raise ValueError(f'{Path(file).name} 与本批另一视频内容相同，请只选择一份。')
             digests.add(digest)
             TencentVideo.validate_video_file(file)
             pending.append(row)
-        if reconcile and matches:
+        if reconcile and (matches or title_changes):
             for row, previous in matches:
                 row.update(status='skipped_completed', phase='prior_publish_verified', previous_completion=previous)
+            for row, title, optimized, new_key in title_changes:
+                row.setdefault('short_title_before_optimization', title)
+                row.update(short_title=optimized, fingerprint=new_key)
             self.save()
             for row, _ in matches:
                 self.emit(row, '已发布，自动跳过')
+            for row, title, optimized, _ in title_changes:
+                self.event('batch_title', (self.indices[id(row)], optimized))
+                self.event('log', f'[{Path(row["file"]).name}] 短标题已自动优化：{title} → {optimized}\n')
         pending.sort(key=lambda row: Path(row['file']).name in self.record.get('publish_last', []))
         return pending
 
