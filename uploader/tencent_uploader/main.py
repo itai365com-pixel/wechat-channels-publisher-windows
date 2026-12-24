@@ -1050,7 +1050,7 @@ class TencentBaseUploader(BaseVideoUploader):
             await asyncio.sleep(poll_interval_seconds)
         raise TimeoutError("封面在等待时间内未生成完成，尚未点击发表")
 
-    async def submit_publish(self, page: Page, *, transition_timeout: float = 45, verification_timeout: float = 180, poll_interval: float = 1, quota_attempt_key=None, on_reserved=None):
+    async def submit_publish(self, page: Page, *, transition_timeout: float = 45, verification_timeout: float = 600, poll_interval: float = 1, quota_attempt_key=None, on_reserved=None):
         is_draft = getattr(self, "is_draft", False)
         budget, token, clicked = DailyPublishBudget(BASE_DIR), None, False
         try:

@@ -427,7 +427,7 @@ class BatchPublisher(Publisher):
                 self.remember_workspace()
             self.load_workspace(account)
         name = self.account_display.get()
-        title = "视频号批量发布助手 v1.12.31"
+        title = "视频号批量发布助手 v1.12.32"
         self.root.title(f"{title} · {name}" if self.fixed_account else title)
 
     def select_account(self, event=None):

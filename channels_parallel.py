@@ -10,6 +10,7 @@ import hashlib
 from pathlib import Path
 import random
 import threading
+from urllib.parse import urlsplit
 
 from conf import BASE_DIR
 from patchright.async_api import async_playwright
@@ -320,6 +321,33 @@ class ParallelPublisher:
         self.emit(row, f'标签{slot+1}：封面就绪，排队发表')
         return app, page
 
+    async def select_collection_before_submit(self, row, app, page, slot):
+        try:
+            await app.apply_collection(page)
+        except RuntimeError as error:
+            location = urlsplit(page.url)
+            if (
+                location.netloc != 'channels.weixin.qq.com'
+                or location.path.rstrip('/') not in ('/platform', '/platform/post/list')
+                or row.get('phase') != 'finalizing'
+                or row.get('submit_clicked_at')
+                or row.get('quota_reservation')
+                or self.stop.is_set()
+            ):
+                raise
+            row.update(status='failed_before_submit', error=str(error), returncode=1,
+                       finished_at=datetime.now().astimezone().isoformat())
+            self.save()
+            self.emit(row, '发表前跳回后台，重新打开发表页并恢复本条视频一次')
+            self.close_sink(row)
+            app, page = await self.prepare(row, slot)
+            if self.embedded_browser:
+                await self.embedded_browser.assert_channels_account(page, self.embedded_username)
+            row['phase'] = 'finalizing'
+            self.save()
+            await app.apply_collection(page)
+        return app, page
+
     async def publish(self, row, prepared, slot):
         app, page = prepared
         with logger.contextualize(parallel_item=row['fingerprint']):
@@ -329,7 +357,7 @@ class ParallelPublisher:
             self.save()
             self.emit(row, f'标签{slot+1}：核对设置并发表')
             await page.bring_to_front()
-            await app.apply_collection(page)
+            app, page = await self.select_collection_before_submit(row, app, page, slot)
             await app.apply_original_statement(page)
             await app.set_thumbnail(page)
             if row.get('schedule'):

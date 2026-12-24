@@ -5,8 +5,9 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from channels_parallel import ParallelPublisher, ReadyFirstScheduler
 from daily_publish_limit import BANGKOK, DailyPublishBudget, DailyPublishLimitReached
@@ -79,6 +80,32 @@ class SimulatedPublisher(ParallelPublisher):
 
 
 class RoundTests(unittest.IsolatedAsyncioTestCase):
+    async def test_collection_recovers_once_when_editor_returns_to_management(self):
+        with TemporaryDirectory() as folder:
+            row = {'file': 'demo.mp4', 'status': 'running', 'phase': 'finalizing'}
+            record = {'account': 'demo', 'items': [row]}
+            with patch('channels_parallel.BASE_DIR', folder):
+                runner = ParallelPublisher(Path(folder, 'queue.json'), record=record, event=lambda *_: None)
+            manager = SimpleNamespace(url='https://channels.weixin.qq.com/platform/post/list')
+            editor = SimpleNamespace(url='https://channels.weixin.qq.com/platform/post/create')
+            missing = RuntimeError('发布页面未发现“添加到合集”入口')
+            first = SimpleNamespace(apply_collection=AsyncMock(side_effect=missing))
+            second = SimpleNamespace(apply_collection=AsyncMock(side_effect=missing))
+
+            with patch.object(runner, 'prepare', AsyncMock(return_value=(second, editor))) as prepare:
+                with self.assertRaisesRegex(RuntimeError, '添加到合集'):
+                    await runner.select_collection_before_submit(row, first, manager, 0)
+                prepare.assert_awaited_once_with(row, 0)
+                second.apply_collection.assert_awaited_once_with(editor)
+
+            for page, token in ((editor, None), (manager, {'id': 'submitted'})):
+                with self.subTest(url=page.url, submitted=bool(token)):
+                    row['quota_reservation'] = token
+                    with patch.object(runner, 'prepare', AsyncMock()) as prepare:
+                        with self.assertRaisesRegex(RuntimeError, '添加到合集'):
+                            await runner.select_collection_before_submit(row, first, page, 0)
+                        prepare.assert_not_awaited()
+
     def publisher(self, folder, clock, count=127, *, path=None, stop=None, draft=False):
         path = path or Path(folder, 'demo.json')
         record = None if path.exists() else {'account':'demo','draft':draft,'items':[
