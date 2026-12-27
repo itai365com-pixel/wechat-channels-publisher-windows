@@ -15,6 +15,7 @@ from patchright.async_api import TimeoutError as BrowserTimeout, async_playwrigh
 
 from channels_account_names import _session_identity, embedded_binding, embedded_username, name_from_auth_data, save_new_account, session_username
 from publisher_lock import AccountLock
+from publish_verification import LoginRequired, ensure_signed_in
 from publisher_preferences import write_local_json
 
 CHANNELS_HOME = 'https://channels.weixin.qq.com/platform'
@@ -137,7 +138,7 @@ class EmbeddedBrowser:
             raise RuntimeError('内嵌浏览器与当前视频号保存的账号不一致，请核对账号。')
         expected = external or saved
         if not expected and not login:
-            raise RuntimeError('请先勾选内嵌模式，在「浏览器」页为当前视频号扫码登录。')
+            raise LoginRequired('请在内嵌浏览器为当前视频号扫码登录。')
 
         def is_auth(response):
             url = urlsplit(response.url)
@@ -170,6 +171,8 @@ class EmbeddedBrowser:
                 nickname, username = await asyncio.wait_for(authenticated, timeout=240 if login else 45)
                 break
             except (asyncio.TimeoutError, BrowserTimeout) as error:
+                if not login:
+                    await ensure_signed_in(page)
                 if attempt + 1 == attempts:
                     raise RuntimeError('无法确认内嵌浏览器已登录视频号。请在「浏览器」页扫码或重试登录检查。') from error
             finally:

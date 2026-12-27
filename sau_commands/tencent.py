@@ -41,6 +41,7 @@ def register(platform_parsers):
         action_parser.add_argument("--account", required=True, help="Tencent user-defined account_name")
         if action_name == "login":
             add_runtime_flags(action_parser)
+            action_parser.add_argument("--force-rescan", action="store_true")
 
     add_account_parser = tencent_actions.add_parser("add-account", help="Scan and save a separate WeChat Channels account")
     add_account_parser.add_argument("--account", required=True, help="New local account ID")
@@ -116,13 +117,13 @@ async def scan_tencent_session(headless):
         return json.loads(candidate.read_text(encoding="utf-8")), read_account_name(candidate)
 
 
-async def login_tencent_account(account_name: str, headless: bool = True) -> dict:
+async def login_tencent_account(account_name: str, headless: bool = True, *, force_rescan=False) -> dict:
     account_file = resolve_account_file("tencent", account_name)
     expected = embedded_username(Path(BASE_DIR), account_name)
     if account_file.is_file():
         username, _ = _session_identity(account_file)
         expected = username or expected
-        if await tencent_cookie_auth(str(account_file), remember_name=True):
+        if not force_rescan and await tencent_cookie_auth(str(account_file), remember_name=True):
             return {"success": True, "account_file": str(account_file)}
 
     state, nickname = await scan_tencent_session(headless)
@@ -187,7 +188,7 @@ async def upload_tencent_video(request: TencentVideoUploadRequest) -> Path:
 async def run(args):
     """执行本平台命令；发布结果由平台实现核验。"""
     if args.action == "login":
-        result = await login_tencent_account(args.account, headless=args.headless)
+        result = await login_tencent_account(args.account, headless=args.headless, force_rescan=args.force_rescan)
         if not result["success"]:
             raise RuntimeError(result["message"])
         print(f"Tencent/WeChat Channels login flow completed: {result['account_file']}")

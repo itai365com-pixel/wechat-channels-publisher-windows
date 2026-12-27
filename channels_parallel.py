@@ -16,6 +16,7 @@ from conf import BASE_DIR
 from patchright.async_api import async_playwright
 from loguru import logger
 from publisher_lock import AccountLock
+from publish_verification import LoginRequired, SubmissionUnconfirmed, ensure_signed_in
 from publisher_options import cli_schedule, optimize_short_title, short_title_issues
 from batch_table import description_with_tags
 from daily_publish_limit import BANGKOK, DailyPublishBudget, PublishLimitReached, SUBMIT_PHASES
@@ -186,6 +187,7 @@ class ParallelPublisher:
         self.budget = budget or DailyPublishBudget(self.root)
         self.sleep = sleep
         self.limit_reached = False
+        self.login_required = None
         self.selected = set()
 
     def save(self):
@@ -226,6 +228,10 @@ class ParallelPublisher:
                 raise ValueError('队列包含重复视频文件')
             files.add(file)
             if row.get('status') in FINISHED_ITEMS:
+                continue
+            if (self.record.get('login_recheck_required') and row.get('status') == 'unknown'
+                    and row.get('phase') == 'submit_started' and row.get('submit_clicked_at')):
+                pending.append(row)
                 continue
             if row.get('status') not in ('pending', 'failed_before_submit'):
                 raise ValueError(f'{Path(file).name} 结果待核对，请先点击「核对待确认」查询视频号后台。')
@@ -297,6 +303,7 @@ class ParallelPublisher:
             row.pop(key, None)
         row.pop('error', None)
         row.pop('uploaded_file', None)
+        row.pop('cover_source', None)
         row.update(status='running', phase='preparing', slot=slot + 1, started_at=datetime.now().astimezone().isoformat())
         row['log'] = str(self.logs / f'{datetime.now():%Y%m%d-%H%M%S-%f}-{Path(row["file"]).stem}-parallel.log')
         sink = logger.add(row['log'], colorize=False, format='{time:YYYY-MM-DD HH:mm:ss} {message}',
@@ -315,7 +322,10 @@ class ParallelPublisher:
             row['phase'] = 'waiting_cover'
             self.save()
             self.emit(row, f'标签{slot+1}：等待封面')
-            await app.wait_for_generated_cover(page, timeout_seconds=self.cover_timeout)
+            await app.wait_for_video_cover(page, timeout_seconds=self.cover_timeout,
+                                           on_fallback=lambda: self.emit(row, '封面生成超时，正在设置视频首帧'))
+            if app.first_frame_cover_source:
+                row['cover_source'] = 'video_first_frame'
         row.update(phase='cover_ready', cover_ready_at=datetime.now().astimezone().isoformat())
         self.save()
         self.emit(row, f'标签{slot+1}：封面就绪，排队发表')
@@ -325,6 +335,9 @@ class ParallelPublisher:
         try:
             await app.apply_collection(page)
         except RuntimeError as error:
+            if isinstance(error, LoginRequired):
+                raise
+            await ensure_signed_in(page)
             location = urlsplit(page.url)
             if (
                 location.netloc != 'channels.weixin.qq.com'
@@ -357,6 +370,7 @@ class ParallelPublisher:
             self.save()
             self.emit(row, f'标签{slot+1}：核对设置并发表')
             await page.bring_to_front()
+            await ensure_signed_in(page)
             app, page = await self.select_collection_before_submit(row, app, page, slot)
             await app.apply_original_statement(page)
             await app.set_thumbnail(page)
@@ -372,6 +386,7 @@ class ParallelPublisher:
             if row['uploaded_file'] != str(Path(row['file']).resolve()):
                 raise RuntimeError('视频文件与标签任务不一致，尚未点击发表')
             row['before_submit_text'] = '\n'.join(await page.locator('body').all_inner_texts())
+            await app.verify_first_frame_cover(page)
             self.emit(row, '正在提交并核验后台记录')
             if self.embedded_browser:
                 await self.embedded_browser.assert_channels_account(page, self.embedded_username)
@@ -418,6 +433,18 @@ class ParallelPublisher:
             self.emit(row, str(exc))
             self.close_sink(row)
             return True
+        login_error = exc if isinstance(exc, LoginRequired) else None
+        if not login_error and self.pages:
+            try:
+                await ensure_signed_in(self.pages[row['slot'] - 1])
+            except LoginRequired as error:
+                login_error = error
+            except Exception:
+                pass
+        if login_error:
+            self.login_required = login_error
+            self.record['login_recheck_required'] = True
+            exc = login_error
         uncertain = row.get('phase') == 'submit_started'
         row.update(status='unknown' if uncertain else 'failed_before_submit', returncode=1,
                    error=str(exc), finished_at=datetime.now().astimezone().isoformat())
@@ -435,6 +462,8 @@ class ParallelPublisher:
         self.close_sink(row)
         # A cover timeout affects this item only; other failures may indicate
         # account/terms/shared state trouble and stop further submissions.
+        if login_error:
+            return True
         cover_timeout = row.get('phase') == 'waiting_cover' and '封面在等待时间内未生成完成' in str(exc)
         if cover_timeout:
             slot = row['slot'] - 1
@@ -479,10 +508,54 @@ class ParallelPublisher:
                 return
             await self.sleep(min(seconds, 1))
 
+    async def recheck_after_login(self, page, username):
+        from channels_publish_review import read_recovery_matches, resolve_recovery_match
+
+        rows = self.preflight()
+        self.event('batch_wait', '已登录，正在只读核对后台，确认后继续原队列')
+        if self.record.get('draft'):
+            if any(row.get('phase') in SUBMIT_PHASES for row in rows):
+                raise SubmissionUnconfirmed('草稿已尝试保存，请先在草稿箱核对结果。')
+        else:
+            matches = await read_recovery_matches(page, rows, username)
+            unresolved = []
+            for row, posts in zip(rows, matches):
+                try:
+                    proof = resolve_recovery_match(row, posts)
+                    attempts = (row, *row.get('previous_attempts', ()))
+                    if not proof and any(a.get('submit_clicked_at') or a.get('quota_reservation') for a in attempts):
+                        raise SubmissionUnconfirmed('已有提交记录，后台暂未确认。')
+                except SubmissionUnconfirmed as error:
+                    unresolved.append(f'{Path(row["file"]).name} {error}')
+                    continue
+                if proof:
+                    if row.get('quota_reservation'):
+                        token = self.budget.update(row['quota_reservation'], 'backend_verified')
+                        row['quota_reservation'] = proof['quota_reservation'] = token
+                    row['prior_verification_error'] = row.pop('error', None)
+                    row.update(status='completed', phase='backend_verified', returncode=0,
+                               finished_at=proof['verified_at'], platform_verification=proof)
+                    if not row.get('schedule'):
+                        deadline = datetime.fromisoformat(proof['published_at']) + timedelta(
+                            minutes=random.randint(MIN_POST_INTERVAL_MINUTES, MAX_POST_INTERVAL_MINUTES))
+                        existing = self.record.get('next_submit_at')
+                        if (deadline > self.budget.current_time()
+                                and (not existing or deadline > datetime.fromisoformat(existing))):
+                            self.record['next_submit_at'] = deadline.isoformat()
+                    self.save()
+                    self.emit(row, '后台已有对应记录，已跳过')
+            if unresolved:
+                raise SubmissionUnconfirmed('；'.join(unresolved))
+        self.record.pop('login_recheck_required', None)
+        self.save()
+        self.event('log', '后台查重通过，继续原发布队列。\n')
+
     async def run_round(self, jobs):
+        from channels_account_names import _session_identity
+
         cookie = self.root / 'cookies' / f'tencent_{self.record["account"]}.json'
         if not self.embedded_browser and (not cookie.is_file() or not await cookie_auth(str(cookie))):
-            raise RuntimeError('视频号登录已失效，请重新扫码')
+            raise LoginRequired('视频号登录已失效，请扫码登录原账号。')
         if self.stop.is_set():
             return
         self.started.clear()
@@ -493,6 +566,8 @@ class ParallelPublisher:
                 self.embedded_username = await self.embedded_browser.verify_channels(pages[0], cookie)
                 if self.stop.is_set():
                     return
+                if self.record.get('login_recheck_required'):
+                    await self.recheck_after_login(pages[0], self.embedded_username)
                 self.pages = pages[:min(self.tabs, len(jobs))]
                 await self.scheduler.run(jobs, self.prepare, self.publish, self.failure, self.cancelled,
                                          last=set(self.record.get('publish_last', [])))
@@ -507,10 +582,14 @@ class ParallelPublisher:
                 context = await browser.new_context(storage_state=str(cookie))
                 self.context = context
                 try:
-                    self.pages = [await context.new_page() for _ in range(min(self.tabs, len(jobs)))]
+                    self.pages = [await context.new_page() for _ in range(max(1, min(self.tabs, len(jobs))))]
+                    if self.record.get('login_recheck_required'):
+                        username, _ = _session_identity(cookie)
+                        await self.recheck_after_login(self.pages[0], username)
                     await self.scheduler.run(jobs, self.prepare, self.publish, self.failure, self.cancelled,
                                              last=set(self.record.get('publish_last', [])))
-                    await context.storage_state(path=str(cookie))
+                    if not self.login_required and jobs:
+                        await context.storage_state(path=str(cookie))
                 finally:
                     await context.close()
             finally:
@@ -534,6 +613,9 @@ class ParallelPublisher:
                     if status == 'completed':
                         self.record.pop('next_round_at', None)
                     return self.finish(status, 0)
+                if self.record.get('login_recheck_required'):
+                    await self.run_round([])
+                    continue
                 if not draft:
                     usage = self.budget.usage(account)
                     self.record['daily_budget'] = usage
@@ -570,6 +652,8 @@ class ParallelPublisher:
                 self.save()
                 self.event('batch_wait', f'第 {self.record["publish_round"]} 轮 · 本轮 {len(jobs)} 条')
                 await self.run_round(jobs)
+                if self.login_required:
+                    raise self.login_required
                 self.record.pop('round_in_progress', None)
                 self.save()
                 if any(row.get('status') in ('unknown','failed_before_submit') for row in jobs if id(row) in self.started):
@@ -579,6 +663,10 @@ class ParallelPublisher:
                     return self.finish('completed', 0)
                 if not self.stop.is_set() and not self.limit_reached and not any(row.get('status') == 'completed' for row in jobs):
                     return self.finish('stopped_for_review', 1)
+        except LoginRequired as error:
+            self.record['login_recheck_required'] = True
+            self.event('log', f'{error} 登录后会先查重再继续。\n')
+            return self.finish('paused_for_login', 1)
         except BaseException:
             self.finish('stopped_for_review', 1)
             raise

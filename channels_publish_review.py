@@ -1,15 +1,103 @@
 """Read back a submitted Channels post and reconcile its local queue."""
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 
 from patchright.async_api import async_playwright
 
+from batch_table import description_with_tags
+
 from channels_account_names import _session_identity
-from daily_publish_limit import DailyPublishBudget
-from publish_verification import SubmissionUnconfirmed, verify_management_record
+from daily_publish_limit import BANGKOK, DailyPublishBudget
+from publish_verification import SubmissionUnconfirmed, caption_key, ensure_signed_in, verify_management_record
 from publisher_lock import AccountLock
 from publisher_preferences import write_local_json
+
+
+def recovery_post_title(post):
+    title = (post.get('desc') or {}).get('shortTitle')
+    if isinstance(title, list):
+        title = next((part.get('shortTitle') for part in title
+                      if isinstance(part, dict) and part.get('shortTitle')), '')
+    return caption_key(title or '')
+
+
+def resolve_recovery_match(row, matches):
+    if not matches:
+        return None
+    expected = row.get('publish_desc') or description_with_tags(row)
+    exact = [post for post in matches if caption_key((post.get('desc') or {}).get('description') or '') == caption_key(expected)]
+    if len(exact) > 1:
+        raise SubmissionUnconfirmed('后台存在多条相同简介，需人工核对。')
+    if not exact:
+        raise SubmissionUnconfirmed('后台找到同名作品，但简介未能匹配，需人工核对。')
+    post = exact[0]
+    desc = post['desc']
+    title = recovery_post_title(post)
+    if not title or title != caption_key(row.get('short_title') or row['title']):
+        raise SubmissionUnconfirmed('后台找到相同简介，但短标题未能匹配，需人工核对。')
+    stamp = post.get('createTime')
+    if (post.get('status') != 1 or post.get('handleStatus') not in (None, 0)
+            or (post.get('disableInfo') or {}).get('isDisabled')
+            or isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or stamp <= 0):
+        raise SubmissionUnconfirmed('后台找到已有作品，发表状态或时间仍需核对。')
+    published = datetime.fromtimestamp(stamp/1000 if stamp > 10**12 else stamp, BANGKOK)
+    if row.get('submit_clicked_at'):
+        attempt = datetime.fromisoformat(row['submit_clicked_at']).astimezone(BANGKOK)
+        if published < attempt - timedelta(minutes=1):
+            raise SubmissionUnconfirmed('同文案作品早于本次提交，需人工核对结果。')
+    return {'verified': True, 'verified_at': datetime.now(BANGKOK).isoformat(), 'draft': False,
+            'matched_description': desc['description'], 'published_at': published.isoformat(),
+            'platform_object_id': str(post.get('objectId') or post['exportId']),
+            'manager_path': '/platform/post/list'}
+
+
+async def read_recovery_matches(page, rows, expected_username):
+    from channels_statistics import management_fetcher
+
+    captions = [caption_key(row.get('publish_desc') or description_with_tags(row)) for row in rows]
+    if not all(captions) or len(set(captions)) != len(captions):
+        raise SubmissionUnconfirmed('待继续队列存在空白或重复简介，无法安全查重。')
+    by_caption = {caption: index for index, caption in enumerate(captions)}
+    by_title = {}
+    for index, row in enumerate(rows):
+        title = caption_key(row.get('short_title') or row['title'])
+        by_title.setdefault(title, set()).add(index)
+    matches = [[] for _ in rows]
+    seen = set()
+    async with management_fetcher(page) as fetch:
+        actual = await page.evaluate("() => localStorage.getItem('finder_username')")
+        if not expected_username or expected_username != actual:
+            raise SubmissionUnconfirmed('后台账号与原队列账号不一致，已停止继续。')
+        total = None
+        number = 1
+        while total is None or len(seen) < total:
+            await ensure_signed_in(page)
+            response = await fetch(number, 20)
+            data = response.get('data') or {}
+            count = data.get('totalCount')
+            posts = data.get('list')
+            if (response.get('errCode') != 0 or type(count) is not int or count < 0
+                    or total not in (None, count) or not isinstance(posts, list)
+                    or len(posts) != min(20, count-len(seen))):
+                raise SubmissionUnconfirmed('后台返回的作品分页不完整，已停止继续。')
+            total = count
+            for post in posts:
+                identifier = str(post.get('objectId') or post.get('exportId') or '')
+                if not identifier or identifier in seen:
+                    raise SubmissionUnconfirmed('后台作品标识缺失或重复，已停止继续。')
+                seen.add(identifier)
+                caption = caption_key((post.get('desc') or {}).get('description') or '')
+                indices = set(by_title.get(recovery_post_title(post), ()))
+                if caption in by_caption:
+                    indices.add(by_caption[caption])
+                for index in indices:
+                    matches[index].append(post)
+            number += 1
+        await ensure_signed_in(page)
+        if await page.evaluate("() => localStorage.getItem('finder_username')") != expected_username:
+            raise SubmissionUnconfirmed('查重期间后台账号发生变化，已停止继续。')
+    return matches
 
 
 def reviewable_item(row):
@@ -77,7 +165,6 @@ async def review_publication(root, manifest, file, account, *, acquire_lock=True
         expected, _ = _session_identity(cookie)
         if not expected:
             raise ValueError("无法识别保存的视频号，请先重新扫码。")
-        from batch_table import description_with_tags
         from utils.base_social_media import set_init_script
 
         chrome = root / ".local/browsers/chromium-1208/chrome-win64/chrome.exe"

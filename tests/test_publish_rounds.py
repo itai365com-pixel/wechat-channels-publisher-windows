@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, patch
 
 from channels_parallel import ParallelPublisher, ReadyFirstScheduler
 from daily_publish_limit import BANGKOK, DailyPublishBudget, DailyPublishLimitReached
+from publish_verification import LoginRequired, SubmissionUnconfirmed, ensure_signed_in
+from uploader.tencent_uploader.main import GeneratedCoverTimeout, TencentVideo
 
 
 class Clock:
@@ -86,8 +88,12 @@ class RoundTests(unittest.IsolatedAsyncioTestCase):
             record = {'account': 'demo', 'items': [row]}
             with patch('channels_parallel.BASE_DIR', folder):
                 runner = ParallelPublisher(Path(folder, 'queue.json'), record=record, event=lambda *_: None)
-            manager = SimpleNamespace(url='https://channels.weixin.qq.com/platform/post/list')
-            editor = SimpleNamespace(url='https://channels.weixin.qq.com/platform/post/create')
+            def page(url):
+                return SimpleNamespace(url=url, is_closed=lambda: False, locator=lambda _: SimpleNamespace(
+                    count=AsyncMock(return_value=0)))
+
+            manager = page('https://channels.weixin.qq.com/platform/post/list')
+            editor = page('https://channels.weixin.qq.com/platform/post/create')
             missing = RuntimeError('发布页面未发现“添加到合集”入口')
             first = SimpleNamespace(apply_collection=AsyncMock(side_effect=missing))
             second = SimpleNamespace(apply_collection=AsyncMock(side_effect=missing))
@@ -105,6 +111,87 @@ class RoundTests(unittest.IsolatedAsyncioTestCase):
                         with self.assertRaisesRegex(RuntimeError, '添加到合集'):
                             await runner.select_collection_before_submit(row, first, page, 0)
                         prepare.assert_not_awaited()
+
+    async def test_cover_fallback_only_for_platform_cover_timeout(self):
+        video = SimpleNamespace(thumbnail_landscape_path=None, thumbnail_portrait_path=None,
+                                wait_for_generated_cover=AsyncMock(), apply_first_frame_cover=AsyncMock())
+        await TencentVideo.wait_for_video_cover(video, 'editor')
+        video.apply_first_frame_cover.assert_not_awaited()
+        video.wait_for_generated_cover.side_effect = GeneratedCoverTimeout()
+        await TencentVideo.wait_for_video_cover(video, 'editor')
+        video.apply_first_frame_cover.assert_awaited_once_with('editor')
+        video.wait_for_generated_cover.side_effect = LoginRequired('扫码')
+        with self.assertRaises(LoginRequired):
+            await TencentVideo.wait_for_video_cover(video, 'editor')
+        video.apply_first_frame_cover.assert_awaited_once()
+
+    async def test_popup_pauses_account_before_or_after_click(self):
+        page = SimpleNamespace(is_closed=lambda: False, url='https://channels.weixin.qq.com/platform/post/create',
+                               locator=lambda _: SimpleNamespace(count=AsyncMock(return_value=1), all_inner_texts=AsyncMock(return_value=[])))
+        with self.assertRaises(LoginRequired):
+            await ensure_signed_in(page)
+        with TemporaryDirectory() as folder:
+            runner = self.publisher(folder, Clock(), 1)
+            row = runner.record['items'][0]
+            runner.pages = [page]
+            row.update(slot=1, phase='finalizing')
+            self.assertTrue(await runner.failure(row, RuntimeError('合集控件无法点击')))
+            self.assertEqual(row['status'], 'failed_before_submit')
+            self.assertTrue(runner.record['login_recheck_required'])
+            row.update(phase='submit_started', submit_clicked_at='2026-05-12T09:00:00+07:00')
+            self.assertTrue(await runner.failure(row, LoginRequired('扫码')))
+            self.assertEqual(row['status'], 'unknown')
+            self.assertIn('submit_clicked_at', row)
+
+    async def test_login_failure_persists_pause_across_restart(self):
+        with TemporaryDirectory() as folder:
+            runner = self.publisher(folder, Clock(), 1)
+            with patch.object(runner, 'run_round', AsyncMock(side_effect=LoginRequired('扫码'))):
+                self.assertEqual(await runner.run(), 1)
+            saved = json.loads(runner.path.read_bytes())
+            self.assertEqual(saved['status'], 'paused_for_login')
+            self.assertTrue(saved['login_recheck_required'])
+            self.assertEqual(saved['items'][0]['status'], 'pending')
+
+    async def test_recovery_marks_exact_match_and_holds_unconfirmed_submit(self):
+        with TemporaryDirectory() as folder:
+            runner = self.publisher(folder, Clock(), 3)
+            runner.record['login_recheck_required'] = True
+            first, missing, unknown = runner.record['items']
+            first.update(title='示例短标题一', publish_desc='完整简介一 #话题')
+            missing.update(title='示例短标题二', publish_desc='完整版简介二')
+            unknown.update(title='示例短标题三', publish_desc='完整版简介三',
+                           status='unknown', phase='submit_started',
+                           submit_clicked_at='2026-05-12T09:00:00+07:00')
+            post = {'objectId':'sample-1', 'status':1,
+                    'desc':{'description':'完整简介一\n#话题', 'shortTitle':'示例短标题一'},
+                    'createTime':int(runner.clock.now.timestamp())}
+            with patch.object(runner, 'preflight', return_value=[first, missing, unknown]), \
+                 patch('channels_publish_review.read_recovery_matches', AsyncMock(return_value=[[post],[],[]])):
+                with self.assertRaisesRegex(SubmissionUnconfirmed, '已有提交记录'):
+                    await runner.recheck_after_login('管理页', '原账号')
+            saved = json.loads(runner.path.read_bytes())
+            self.assertEqual([row['status'] for row in saved['items']], ['completed','pending','unknown'])
+            self.assertEqual(saved['items'][0]['platform_verification']['platform_object_id'], 'sample-1')
+            self.assertTrue(saved['login_recheck_required'])
+
+    async def test_resume_checks_backend_before_opening_new_upload(self):
+        with TemporaryDirectory() as folder:
+            runner = self.publisher(folder, Clock(), 1)
+            runner.record['login_recheck_required'] = True
+            publish = runner.run_round
+            calls = []
+
+            async def run_round(rows):
+                calls.append(len(rows))
+                if not rows:
+                    runner.record.pop('login_recheck_required')
+                else:
+                    await publish(rows)
+
+            with patch.object(runner,'run_round',run_round):
+                self.assertEqual(await runner.run(), 0)
+            self.assertEqual(calls, [0,1])
 
     def publisher(self, folder, clock, count=127, *, path=None, stop=None, draft=False):
         path = path or Path(folder, 'demo.json')

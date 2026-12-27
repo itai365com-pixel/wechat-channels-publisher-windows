@@ -17,7 +17,8 @@ class PublishHistoryTests(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
 
         page = SimpleNamespace(url="https://channels.weixin.qq.com/platform/post/list",
-                               is_closed=lambda: False, goto=AsyncMock())
+                               is_closed=lambda: False, goto=AsyncMock(),
+                               locator=lambda _: SimpleNamespace(count=AsyncMock(return_value=0)))
         caption = "曼谷夜市 泰语点餐\n#泰语 #曼谷"
         rows = [{"caption": "曼谷夜市 泰语点餐 #泰语 #曼谷",
                  "row_text": "曼谷夜市 泰语点餐 #泰语 #曼谷\n2026年11月13日 11:49"}]

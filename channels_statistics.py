@@ -1,5 +1,6 @@
 """Read-only, complete pagination of the account's video management statistics."""
 import asyncio
+from contextlib import asynccontextmanager
 import copy
 from datetime import datetime, timedelta
 import json
@@ -12,7 +13,7 @@ from patchright.async_api import async_playwright
 from conf import BASE_DIR, LOCAL_CHROME_PATH
 from daily_publish_limit import BANGKOK
 from publisher_lock import AccountLock
-from publish_verification import check_session
+from publish_verification import ensure_signed_in
 from utils.base_social_media import set_init_script
 
 
@@ -109,6 +110,64 @@ async def collect_statistics(fetch_page, *, days=7, top=10, now=None, page_size=
     raise StatisticsReadError('作品超过本次扫描范围，未生成排名。')
 
 
+@asynccontextmanager
+async def management_fetcher(page):
+    """Replay only the read-only list request observed in the current account UI."""
+    tasks = set()
+    template = asyncio.get_running_loop().create_future()
+    async def observe(response):
+        endpoint = urlsplit(response.url)
+        if endpoint.netloc != 'channels.weixin.qq.com' or not endpoint.path.endswith('/post/post_list'):
+            return
+        try:
+            request = response.request
+            body = request.post_data_json
+            if body.get('pageSize') == 20 and body.get('currentPage') == 1 and not template.done():
+                payload = await response.json()
+                headers = {k:v for k,v in (await request.all_headers()).items()
+                           if k.lower() not in ('cookie','content-length','host','connection')}
+                template.set_result((response.url, body, headers, payload))
+        except Exception:
+            pass
+    def observed(response):
+        task = asyncio.create_task(observe(response));tasks.add(task);task.add_done_callback(tasks.discard)
+    page.on('response', observed)
+    try:
+        await page.goto('https://channels.weixin.qq.com/platform/post/list', wait_until='commit', timeout=45000)
+        deadline, opened = time.monotonic()+90, False
+        while not template.done() and time.monotonic() < deadline:
+            await ensure_signed_in(page)
+            link = page.get_by_text('全部视频', exact=True).first
+            if not opened and await link.count() and await link.is_visible():
+                await link.click(timeout=8000);opened=True
+            await asyncio.sleep(.5)
+        if not template.done():
+            raise StatisticsReadError('未能加载视频管理统计，请检查登录或网络后重试。')
+        url, payload, headers, first_page = template.result()
+        # The endpoint and request are captured from the user's own UI.
+        # Auth and transport fields remain in memory and are never exported.
+        async def fetch(number, size):
+            if number == 1:
+                return first_page
+            body = copy.deepcopy(payload)
+            body.update(currentPage=number, pageSize=size, timestamp=str(int(time.time()*1000)))
+            response = await page.context.request.post(url, data=body, headers=headers, timeout=45000)
+            try:
+                if not response.ok:
+                    raise StatisticsReadError(f'读取第{number}页失败（HTTP {response.status}）。')
+                result = await response.json()
+                await asyncio.sleep(.25)
+                return result
+            finally:
+                await response.dispose()
+        yield fetch
+    finally:
+        page.remove_listener('response', observed)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def read_statistics(account, *, days=7, top=10, output=None, headless=True, acquire_lock=True, progress=None):
     report_window(days)
     if not 1 <= top <= 100:
@@ -122,52 +181,12 @@ async def read_statistics(account, *, days=7, top=10, output=None, headless=True
     try:
         async with async_playwright() as p:
             browser = await p.chromium.launch(executable_path=LOCAL_CHROME_PATH, headless=headless)
-            tasks = set()
             try:
                 context = await browser.new_context(storage_state=str(account_file))
                 await set_init_script(context)
                 page = await context.new_page()
-                template = asyncio.get_running_loop().create_future()
-                async def observe(response):
-                    if not urlsplit(response.url).path.endswith('/post/post_list'):
-                        return
-                    try:
-                        request = response.request
-                        body = request.post_data_json
-                        if body.get('pageSize') == 20 and body.get('currentPage') == 1 and not template.done():
-                            payload = await response.json()
-                            headers = {k:v for k,v in (await request.all_headers()).items()
-                                       if k.lower() not in ('cookie','content-length','host','connection')}
-                            template.set_result((response.url, body, headers, payload))
-                    except Exception:
-                        pass
-                def observed(response):
-                    task = asyncio.create_task(observe(response));tasks.add(task);task.add_done_callback(tasks.discard)
-                page.on('response', observed)
-                await page.goto('https://channels.weixin.qq.com/platform/post/list', wait_until='domcontentloaded', timeout=45000)
-                deadline, opened = time.monotonic()+90, False
-                while not template.done() and time.monotonic() < deadline:
-                    check_session(page)
-                    link = page.get_by_text('全部视频', exact=True).first
-                    if not opened and await link.count() and await link.is_visible():
-                        await link.click(timeout=8000);opened=True
-                    await asyncio.sleep(.5)
-                if not template.done():
-                    raise StatisticsReadError('未能加载视频管理统计，请检查登录或网络后重试。')
-                url, payload, headers, first_page = template.result()
-                # The endpoint and request are captured from the user's own UI.
-                # Auth and transport fields remain in memory and are never exported.
-                async def fetch(number, size):
-                    if number == 1:
-                        return first_page
-                    body = copy.deepcopy(payload)
-                    body.update(currentPage=number, pageSize=size, timestamp=str(int(time.time()*1000)))
-                    response = await context.request.post(url, data=body, headers=headers, timeout=45000)
-                    if not 200 <= response.status < 300:
-                        raise StatisticsReadError(f'读取第{number}页失败（HTTP {response.status}）。')
-                    await asyncio.sleep(.25)
-                    return await response.json()
-                result = await collect_statistics(fetch, days=days, top=top, progress=progress)
+                async with management_fetcher(page) as fetch:
+                    result = await collect_statistics(fetch, days=days, top=top, progress=progress)
                 result['account'] = account
                 if output:
                     output = Path(output)
@@ -177,9 +196,6 @@ async def read_statistics(account, *, days=7, top=10, output=None, headless=True
                     temporary.replace(output)
                 return result
             finally:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
                 await browser.close()
     finally:
         if lock:

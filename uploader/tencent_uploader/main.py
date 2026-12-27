@@ -9,6 +9,7 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urljoin, urlsplit
 
 from patchright.async_api import Page, TimeoutError as BrowserTimeout
@@ -19,7 +20,7 @@ from conf import BASE_DIR, DEBUG_MODE, LOCAL_CHROME_HEADLESS, LOCAL_CHROME_PATH
 from uploader.base_video import BaseVideoUploader
 from utils.base_social_media import set_init_script
 from utils.log import tencent_logger
-from publish_verification import SubmissionUnconfirmed, check_session, visible_feedback, check_rejection, verify_management_record
+from publish_verification import SubmissionUnconfirmed, ensure_signed_in, visible_feedback, check_rejection, verify_management_record
 from daily_publish_limit import DailyPublishBudget
 from channels_account_names import name_from_auth_data, remember_account_name
 
@@ -29,6 +30,10 @@ TENCENT_UPLOAD_URL = "https://channels.weixin.qq.com/platform/post/create"
 TENCENT_MANAGE_URL = "https://channels.weixin.qq.com/platform/post/list"
 TENCENT_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
 TENCENT_PUBLISH_STRATEGY_SCHEDULED = "scheduled"
+
+
+class GeneratedCoverTimeout(TimeoutError):
+    pass
 
 
 def _msg(emoji: str, text: str) -> str:
@@ -157,6 +162,9 @@ async def cookie_auth(account_file, *, remember_name=False):
                 return False
             except Exception:
                 pass  # 8 秒内未跳转, 大概率已登录
+
+            if await page.locator('.login-modal-wrap:visible').count():
+                return False
 
             # 双保险: 页面里出现微信扫码登录 iframe 也视为失效
             for fr in page.frames:
@@ -959,6 +967,7 @@ class TencentBaseUploader(BaseVideoUploader):
         last_report = 0.0
         retries = 0
         while True:
+            await ensure_signed_in(page)
             if time.monotonic() > deadline:
                 try:
                     shot = Path(BASE_DIR) / "debug_tencent_upload_timeout.png"
@@ -1018,6 +1027,7 @@ class TencentBaseUploader(BaseVideoUploader):
         stable_since = None
         last_report = -30.0
         while time.monotonic() - start < timeout_seconds:
+            await ensure_signed_in(page)
             generating = page.get_by_text("生成中", exact=False)
             pending = False
             for label in await generating.all():
@@ -1048,13 +1058,13 @@ class TencentBaseUploader(BaseVideoUploader):
                 tencent_logger.info(_msg("🖼️", "封面生成等待完成"))
                 return
             await asyncio.sleep(poll_interval_seconds)
-        raise TimeoutError("封面在等待时间内未生成完成，尚未点击发表")
+        raise GeneratedCoverTimeout("封面在等待时间内未生成完成，尚未点击发表")
 
     async def submit_publish(self, page: Page, *, transition_timeout: float = 45, verification_timeout: float = 600, poll_interval: float = 1, quota_attempt_key=None, on_reserved=None):
         is_draft = getattr(self, "is_draft", False)
         budget, token, clicked = DailyPublishBudget(BASE_DIR), None, False
         try:
-            check_session(page)
+            await ensure_signed_in(page)
             await self._dismiss_switch_account_dialog(page)
             publish_btn = page.get_by_role("button", name="发表", exact=True).first if not is_draft else page.get_by_role("button", name="保存草稿").first
             await publish_btn.wait_for(state='visible', timeout=max(100, int(transition_timeout * 1000)))
@@ -1082,7 +1092,7 @@ class TencentBaseUploader(BaseVideoUploader):
             tencent_logger.info(_msg('🧾', '已点击提交，正在等待平台及后台记录核验'))
             deadline = time.monotonic() + transition_timeout
             while time.monotonic() < deadline:
-                check_session(page)
+                await ensure_signed_in(page)
                 feedback = await visible_feedback(page)
                 check_rejection(feedback)
                 from urllib.parse import urlsplit
@@ -1163,6 +1173,7 @@ class TencentVideo(TencentBaseUploader):
         self.declare_original = declare_original
         self.content_label = content_label
         self.description_only = description_only
+        self.first_frame_cover_source = None
 
     async def validate_upload_args(self):
         await self.validate_base_args()
@@ -1283,6 +1294,94 @@ class TencentVideo(TencentBaseUploader):
                 "3:4 竖版",
             )
 
+    @staticmethod
+    def first_frame_cover(video, image):
+        # Import only for the fallback so ordinary uploads do not load OpenCV.
+        import cv2
+
+        capture = cv2.VideoCapture(str(video))
+        try:
+            ok, frame = capture.read()
+        finally:
+            capture.release()
+        if not ok or frame is None:
+            raise RuntimeError('无法读取视频首帧，尚未点击发表。')
+        ok, encoded = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 94])
+        if not ok:
+            raise RuntimeError('无法生成首帧封面文件，尚未点击发表。')
+        image.write_bytes(encoded.tobytes())
+
+    async def cover_preview_source(self, page):
+        preview = page.locator('.vertical-cover-wrap img.cover-img-vertical').first
+        if not await preview.count():
+            return ''
+        return await preview.evaluate(
+            'img => img.complete && img.naturalWidth ? (img.currentSrc || img.src) : ""'
+        )
+
+    async def wait_for_video_cover(self, page, *, timeout_seconds=1800, on_fallback=None):
+        try:
+            await self.wait_for_generated_cover(page, timeout_seconds=timeout_seconds)
+        except GeneratedCoverTimeout:
+            if self.thumbnail_landscape_path or self.thumbnail_portrait_path:
+                raise
+            if on_fallback:
+                on_fallback()
+            tencent_logger.info(_msg("🖼️", "平台封面生成超时，改用视频首帧"))
+            await self.apply_first_frame_cover(page)
+
+    async def apply_first_frame_cover(self, page):
+        await ensure_signed_in(page)
+        preview = await self.cover_preview_source(page)
+        card = page.locator('.vertical-cover-wrap:visible').first
+        edit = card.get_by_text('编辑', exact=True)
+        dialog = page.locator('.edit-cover-dialog .weui-desktop-dialog:visible').first
+        try:
+            # The image can overlap the hover button on the current editor.
+            await card.hover(timeout=5000)
+            try:
+                await edit.click(timeout=2500)
+            except BrowserTimeout:
+                await ensure_signed_in(page)
+                if not await dialog.count() and await edit.is_visible():
+                    await edit.dispatch_event('click', timeout=3000)
+            await dialog.get_by_text('编辑封面', exact=True).wait_for(state='visible', timeout=12000)
+            with TemporaryDirectory(prefix='channels-cover-') as folder:
+                image = Path(folder) / 'first-frame.jpg'
+                self.first_frame_cover(self.file_path, image)
+                upload = dialog.locator('.single-cover-uploader-wrap input[type=file]')
+                await upload.set_input_files(str(image), timeout=10000)
+                crop = page.locator('.weui-desktop-dialog:visible').filter(
+                    has=page.get_by_text('裁剪封面图', exact=True)).last
+                for _ in range(20):
+                    await ensure_signed_in(page)
+                    if await crop.is_visible():
+                        await crop.get_by_role('button', name='确定', exact=True).click(timeout=8000)
+                        break
+                    if await dialog.locator('img').evaluate_all(
+                        "imgs => imgs.some(img => img.naturalWidth > 0 && /^(blob:|data:)/.test(img.currentSrc))"
+                    ):
+                        break
+                    await asyncio.sleep(.35)
+                await dialog.get_by_role('button', name='确认', exact=True).click(timeout=14000)
+                await dialog.wait_for(state='hidden', timeout=14000)
+            for _ in range(30):
+                await ensure_signed_in(page)
+                current = await self.cover_preview_source(page)
+                if current and current != preview:
+                    self.first_frame_cover_source = current
+                    tencent_logger.success(_msg("🖼️", "已核验首帧封面预览"))
+                    return
+                await asyncio.sleep(.5)
+        except BrowserTimeout as exc:
+            await ensure_signed_in(page)
+            raise RuntimeError('无法设置首帧封面，请检查封面编辑器，尚未点击发表。') from exc
+        raise RuntimeError('未能核验首帧封面预览，尚未点击发表。')
+
+    async def verify_first_frame_cover(self, page):
+        if self.first_frame_cover_source and await self.cover_preview_source(page) != self.first_frame_cover_source:
+            raise RuntimeError('首帧封面预览已变化，尚未点击发表。')
+
     async def prepare_video_for_publish(self, page: Page) -> None:
         await self.wait_for_realtime_verification(page)
         if self.description_only:
@@ -1331,7 +1430,7 @@ class TencentVideo(TencentBaseUploader):
             await self.upload_video_file(page, self.file_path)
             await self.prepare_video_for_publish(page)
             await self.wait_for_upload_complete(page)
-            await self.wait_for_generated_cover(page)
+            await self.wait_for_video_cover(page)
             # 上传完成、表单稳定后再选合集（否则上传中选的会被重置）
             await self.apply_collection(page)
             await self.apply_original_statement(page)
@@ -1343,6 +1442,7 @@ class TencentVideo(TencentBaseUploader):
             await self.set_short_title(page, self.title, self.short_title)
             if self.require_collection:
                 await self.verify_collection(page)
+            await self.verify_first_frame_cover(page)
             await self.submit_publish(page)
 
             await context.storage_state(path=self.account_file)

@@ -427,7 +427,7 @@ class BatchPublisher(Publisher):
                 self.remember_workspace()
             self.load_workspace(account)
         name = self.account_display.get()
-        title = "视频号批量发布助手 v1.12.32"
+        title = "视频号批量发布助手 v1.12.33"
         self.root.title(f"{title} · {name}" if self.fixed_account else title)
 
     def select_account(self, event=None):
@@ -1136,7 +1136,9 @@ class BatchPublisher(Publisher):
                 self.batch_results += ' · 队列已暂停'
             failed = [row for row in self.manifest['items'] if row.get('status') == 'failed_before_submit']
             uncertain = [row for row in self.manifest['items'] if row.get('status') == 'unknown']
-            if uncertain:
+            if error and self.manifest.get('login_recheck_required'):
+                self.batch_results += f' · 后台查重未完成：{error}'
+            elif uncertain:
                 self.batch_results += f' · {len(uncertain)} 条发表结果待核对'
             elif failed:
                 cause = next((row for row in failed if '安全停止' not in row.get('error', '')), failed[0])
@@ -1173,6 +1175,15 @@ class BatchPublisher(Publisher):
         if self.task_browser and action in {"扫码登录", "内嵌扫码登录", "检查登录"} and not code:
             self.status.set("内嵌浏览器登录已核验")
             self.login_status.set("内嵌浏览器登录有效 · 可以发布视频")
+        if action in {"扫码登录", "内嵌扫码登录"}:
+            recovery = getattr(self, 'resume_after_login', None)
+            self.resume_after_login = None
+            if recovery:
+                path, account = recovery
+                if not code and self.account.get() == account:
+                    self.root.after_idle(lambda: self.resume_batch(path))
+                else:
+                    self.status.set('队列保持暂停 · 登录原账号后可继续已有队列')
         if action == ADD_ACCOUNT_ACTION and self.task_browser and not code:
             self.use_embedded_browser.set(True)
             self.remember_workspace()
@@ -1196,6 +1207,21 @@ class BatchPublisher(Publisher):
             self.stop_button.configure(state="disabled")
             self.sheet_box.configure(state="readonly")
             self.status.set((self.batch_results or "批次已结束") + (" · 请检查日志" if code else ""))
+            if self.manifest.get('status') == 'paused_for_login':
+                self.status.set('队列已暂停 · 请扫码登录原账号，登录后先查重')
+                if not self.stop_requested.is_set():
+                    self.root.after_idle(self.offer_batch_login)
+
+    def offer_batch_login(self):
+        if self.busy or self.account.get() != self.manifest['account']:
+            return
+        message = ('扫码登录原视频号后，助手会先核对后台已有作品，再继续原队列。'
+                   '已发表的会跳过，结果仍不明确的会留待核对。\n\n现在打开扫码窗口？')
+        if messagebox.askyesno('视频号登录失效 · 队列已暂停', message, parent=self.root):
+            account = self.manifest['account']
+            self.resume_after_login = self.manifest_path, account
+            if not self.start(['login', '--account', account, '--headed', '--force-rescan'], '扫码登录'):
+                self.resume_after_login = None
 
     def close(self):
         if self.official_account_page is not None and self.official_account_page.syncing:

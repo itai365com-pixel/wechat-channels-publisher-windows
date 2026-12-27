@@ -10,6 +10,10 @@ class SubmissionUnconfirmed(RuntimeError):
     pass
 
 
+class LoginRequired(SubmissionUnconfirmed):
+    pass
+
+
 def clean_caption(text):
     return str(text).replace('\r\n', '\n').replace('\xa0', ' ').replace('\u200b', '').strip()
 
@@ -24,7 +28,13 @@ def check_session(page):
         raise SubmissionUnconfirmed('发表页面已关闭，结果待核对；不能直接重传。')
     url = urlsplit(page.url)
     if 'login' in url.path.lower() or url.hostname == 'open.weixin.qq.com':
-        raise SubmissionUnconfirmed('登录已失效或被跳回登录页，发表结果待核对；请重新登录核对后台。')
+        raise LoginRequired('视频号登录已失效，请扫码登录原账号。')
+
+
+async def ensure_signed_in(page):
+    check_session(page)
+    if await page.locator('.login-modal-wrap:visible').count():
+        raise LoginRequired('视频号弹出了登录窗口，请扫码登录原账号。')
 
 
 async def visible_feedback(page):
@@ -71,7 +81,7 @@ async def verify_management_record(page, caption, submitted_at, *, timeout_secon
     last_search = 0
     opened_list = False
     while time.monotonic() < deadline:
-        check_session(page)
+        await ensure_signed_in(page)
         check_rejection(await visible_feedback(page))
         # Check the newest unfiltered rows before applying search. A phrase
         # search may not be indexed yet even though the new work is present.
