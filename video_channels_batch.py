@@ -19,7 +19,7 @@ from channels_first_comments import FirstCommentQueue, FirstCommentWindow
 from channels_account_names import ADD_ACCOUNT_ACTION, saved_account_aliases
 from publisher_lock import AccountLock
 from publisher_preferences import account_workspace_folder, first_directory, load_batch_paths, remember_batch_paths, write_local_json
-from video_channels_gui import Publisher, ROOT
+from video_channels_gui import Publisher, ROOT, STATISTICS_ACTIONS, TOP_DETAILS_ACTION
 from publisher_options import TIME_FORMAT, OptionsPanel, options_summary, planned_times, scrollable_panel, initialize_desktop_app, short_title_issues, normalize_short_title
 
 DEFAULT_FOLDER = Path.home() / "Videos"
@@ -227,7 +227,7 @@ class BatchPublisher(Publisher):
             button = ttk.Button(accounts, text=text, command=callback)
             button.pack(side="left", padx=(10, 0))
             self.controls.append(button)
-        stats = ttk.Button(accounts, text='近7天Top10与分析', command=self.show_statistics)
+        stats = ttk.Button(accounts, text='近7天Top50与分析', command=self.show_statistics)
         stats.pack(side='left', padx=(10,0))
         self.controls.append(stats)
         ttk.Label(accounts, textvariable=self.quota_status, style='Muted.TLabel').pack(side='left', padx=(18, 0))
@@ -427,7 +427,7 @@ class BatchPublisher(Publisher):
                 self.remember_workspace()
             self.load_workspace(account)
         name = self.account_display.get()
-        title = "视频号批量发布助手 v1.12.33"
+        title = "视频号批量发布助手 v1.12.34"
         self.root.title(f"{title} · {name}" if self.fixed_account else title)
 
     def select_account(self, event=None):
@@ -570,9 +570,13 @@ class BatchPublisher(Publisher):
         if self.busy:
             return False
         self.task_browser = None
-        use_embedded = action == "内嵌扫码登录" or (self.use_embedded_browser.get() and action in {
-            "检查登录", "扫码登录", ADD_ACCOUNT_ACTION, "批量发布", "批量保存草稿", "批量定时发表",
-        })
+        active_embedded = (self.embedded_browser is not None and self.embedded_account == self.account.get()
+                           and self.embedded_browser.process.poll() is None)
+        use_embedded = (action == "内嵌扫码登录"
+                        or (action in STATISTICS_ACTIONS and (active_embedded or self.use_embedded_browser.get()))
+                        or (self.use_embedded_browser.get() and action in {
+                            "检查登录", "扫码登录", ADD_ACCOUNT_ACTION, "批量发布", "批量保存草稿", "批量定时发表",
+                        }))
         if use_embedded:
             try:
                 self.task_browser = self.browser_for_account()
@@ -1076,7 +1080,41 @@ class BatchPublisher(Publisher):
         except Exception as exc:
             messagebox.showerror('无法继续队列', str(exc), parent=self.root)
 
+    async def read_embedded_statistics(self, action):
+        from channels_report import generate_analysis
+
+        account = self.embedded_account
+        cookie = ROOT / 'cookies' / f'tencent_{account}.json'
+        async with self.task_browser.pages() as pages:
+            page = pages[1]
+            identity = await self.task_browser.verify_channels(page, cookie)
+            device = await page.context.new_cdp_session(page)
+            try:
+                await device.send('Emulation.setDeviceMetricsOverride',
+                                  {'width': 1440, 'height': 1000, 'deviceScaleFactor': 1, 'mobile': False})
+                refreshing = action == TOP_DETAILS_ACTION
+                await generate_analysis(
+                    account, self.stats_details_path if refreshing else self.stats_path,
+                    snapshot_path=self.stats_path if refreshing else None, page=page, expected_username=identity,
+                    acquire_lock=False, progress=lambda text: self.events.put(('log', text+'\\n')),
+                )
+            finally:
+                if not page.is_closed():
+                    try:
+                        await device.send('Emulation.clearDeviceMetricsOverride')
+                    finally:
+                        await device.detach()
+
     def run_cli(self, arguments, action):
+        if self.task_browser and action in STATISTICS_ACTIONS:
+            code = 1
+            try:
+                asyncio.run(self.read_embedded_statistics(action))
+                code = 0
+            except Exception as exc:
+                self.events.put(('log', f'视频号数据读取未完成：{exc}\\n'))
+            self.events.put(('done', (code, None, action)))
+            return
         if action == REVIEW_PUBLICATION_ACTION:
             from channels_publish_review import review_publication
 
@@ -1168,6 +1206,9 @@ class BatchPublisher(Publisher):
                 view.refresh()
 
     def task_finished(self, code, action):
+        if self.task_browser and action in STATISTICS_ACTIONS and self.platform.get() == 'browser':
+            self.platform.set('wechat')
+            self.switch_platform()
         super().task_finished(code, action)
         self.browser_mode.state(["!disabled"])
         if self.browser_page is not None:

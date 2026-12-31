@@ -14,6 +14,12 @@ class LoginRequired(SubmissionUnconfirmed):
     pass
 
 
+def is_management_page(page):
+    location = urlsplit(page.url)
+    return (location.netloc == 'channels.weixin.qq.com'
+            and location.path.rstrip('/') in ('/platform', '/platform/post/list', '/platform/post/draft'))
+
+
 def clean_caption(text):
     return str(text).replace('\r\n', '\n').replace('\xa0', ' ').replace('\u200b', '').strip()
 

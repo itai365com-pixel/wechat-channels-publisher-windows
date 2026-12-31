@@ -2,11 +2,11 @@
 
 **WeChat Channels & TikTok Batch Publisher for Windows**
 
-这是一款免费开源的 **微信视频号批量发布工具**，适用于 Windows 10 / 11。支持 Excel / CSV 文案导入、批量上传、定时发表、断点续发、发布去重和近 7 天播放 Top10 分析，也支持 TikTok、YouTube 批量发布和微信公众号 AI 图文草稿。
+这是一款免费开源的 **微信视频号批量发布工具**，适用于 Windows 10 / 11。支持 Excel / CSV 文案导入、批量上传、定时发表、断点续发、发布去重和近 7 天播放 Top50 分析，也支持 TikTok、YouTube 批量发布和微信公众号 AI 图文草稿。
 
-<a href="https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.33/wechat-channels-publisher-windows-v1.12.33-x64.exe"><img src="docs/screenshots/download-windows.png" width="261" alt="下载 v1.12.33 Windows x64 安装包"></a>
+<a href="https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.34/wechat-channels-publisher-windows-v1.12.34-x64.exe"><img src="docs/screenshots/download-windows.png" width="261" alt="下载 v1.12.34 Windows x64 安装包"></a>
 
-[免费下载 v1.12.33 Windows 安装包](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.33/wechat-channels-publisher-windows-v1.12.33-x64.exe) · [版本说明与 SHA256 校验](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/tag/v1.12.33) · [中文更新日志](CHANGELOG.md)
+[免费下载 v1.12.34 Windows 安装包](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/download/v1.12.34/wechat-channels-publisher-windows-v1.12.34-x64.exe) · [版本说明与 SHA256 校验](https://github.com/itai365com-pixel/wechat-channels-publisher-windows/releases/tag/v1.12.34) · [中文更新日志](CHANGELOG.md)
 
 [项目主页](https://itai365com-pixel.github.io/wechat-channels-publisher-windows/) · [视频号使用指南](#如何批量发布视频号视频) · [TikTok 使用指南](#tiktok-批量发布) · [YouTube 使用指南](#youtube-批量发布) · [多平台发布](#从一个页面启动多平台发布) · [公众号 AI 图文草稿](#微信公众号-ai-图文草稿)
 
@@ -66,9 +66,9 @@ ep002.mp4,第二条短标题,这里填写第二条视频简介
 - 点击发表后最多等待 10 分钟核验后台记录。若仍显示「待核对」，可点击「核对待确认」查询后台。找到唯一匹配后，助手更新本地记录，续发时会跳过该作品。
 - 点击「暂停队列」后，已开始的条目结束即暂停。重新打开程序时，可通过「继续已有队列」恢复原队列及轮间等待。
 
-## 视频号数据分析与近 7 天播放 Top10
+## 视频号数据分析与近 7 天播放 Top50
 
-点击「近7天Top10与分析」读取最近 7 个曼谷自然日内发表的作品，按读取时的累计播放量排名。工具只为入榜作品读取详情，生成包含完播、平均观看、留存采样、播放来源和选题建议的本地 HTML 报告。后台缺失的指标会标为「未提供」。
+点击「近7天Top50与分析」，按最近 7 个曼谷自然日内发表作品的当前累计播放量取前 50 条。助手只读取入榜作品的详情，自动生成并打开本地 HTML 报告，包含完播、平均观看、互动、留存、播放来源和每日趋势。符合条件的作品不足 50 条时按实际数量生成。可在同一窗口刷新固定名单的详情。
 
 ## TikTok 批量发布
 

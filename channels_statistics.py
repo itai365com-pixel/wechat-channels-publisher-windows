@@ -9,7 +9,7 @@ from pathlib import Path
 import time
 from urllib.parse import urlsplit
 
-from patchright.async_api import async_playwright
+from patchright.async_api import Error as BrowserError, async_playwright
 from conf import BASE_DIR, LOCAL_CHROME_PATH
 from daily_publish_limit import BANGKOK
 from publisher_lock import AccountLock
@@ -19,6 +19,35 @@ from utils.base_social_media import set_init_script
 
 class StatisticsReadError(RuntimeError):
     pass
+
+
+def navigation_interrupted(error):
+    return 'Execution context was destroyed' in str(error) or 'Cannot find context with specified id' in str(error)
+
+
+@asynccontextmanager
+async def statistics_page(account_file, *, headless, page=None):
+    if page is not None:
+        yield page
+        return
+    if not account_file.is_file():
+        raise StatisticsReadError('请先为当前视频号扫码登录。')
+    async with async_playwright() as driver:
+        browser = await driver.chromium.launch(executable_path=LOCAL_CHROME_PATH, headless=headless)
+        try:
+            context = await browser.new_context(storage_state=str(account_file), viewport={'width': 1440, 'height': 1000})
+            await set_init_script(context)
+            yield await context.new_page()
+        finally:
+            await browser.close()
+
+
+async def assert_statistics_account(page, expected_username):
+    if expected_username:
+        await ensure_signed_in(page)
+        actual = await page.evaluate("() => localStorage.getItem('finder_username')")
+        if actual != expected_username:
+            raise StatisticsReadError('后台账号与选定的视频号不一致，已停止读取。')
 
 
 def report_window(days=7, now=None):
@@ -136,10 +165,15 @@ async def management_fetcher(page):
         await page.goto('https://channels.weixin.qq.com/platform/post/list', wait_until='commit', timeout=45000)
         deadline, opened = time.monotonic()+90, False
         while not template.done() and time.monotonic() < deadline:
-            await ensure_signed_in(page)
-            link = page.get_by_text('全部视频', exact=True).first
-            if not opened and await link.count() and await link.is_visible():
-                await link.click(timeout=8000);opened=True
+            try:
+                await ensure_signed_in(page)
+                link = page.get_by_text('全部视频', exact=True).first
+                if not opened and await link.is_visible():
+                    await link.click(timeout=8000)
+                    opened = True
+            except BrowserError as error:
+                if not navigation_interrupted(error):
+                    raise
             await asyncio.sleep(.5)
         if not template.done():
             raise StatisticsReadError('未能加载视频管理统计，请检查登录或网络后重试。')
@@ -168,35 +202,29 @@ async def management_fetcher(page):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def read_statistics(account, *, days=7, top=10, output=None, headless=True, acquire_lock=True, progress=None):
+async def read_statistics(account, *, days=7, top=10, output=None, headless=True, acquire_lock=True,
+                          progress=None, page=None, expected_username=None):
     report_window(days)
     if not 1 <= top <= 100:
         raise ValueError('排名数量应为1至100。')
     root = Path(BASE_DIR)
     account_file = root/'cookies'/f'tencent_{account}.json'
-    if not account_file.is_file():
-        raise StatisticsReadError('请先扫码登录此视频号，再读取统计。')
     lock = AccountLock(root/'.local/gui/account-locks', account).acquire() if acquire_lock else None
     progress = progress or (lambda text: print(text, flush=True))
     try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(executable_path=LOCAL_CHROME_PATH, headless=headless)
-            try:
-                context = await browser.new_context(storage_state=str(account_file))
-                await set_init_script(context)
-                page = await context.new_page()
-                async with management_fetcher(page) as fetch:
-                    result = await collect_statistics(fetch, days=days, top=top, progress=progress)
-                result['account'] = account
-                if output:
-                    output = Path(output)
-                    output.parent.mkdir(parents=True, exist_ok=True)
-                    temporary = output.with_suffix('.tmp')
-                    temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
-                    temporary.replace(output)
-                return result
-            finally:
-                await browser.close()
+        async with statistics_page(account_file, headless=headless, page=page) as working_page:
+            async with management_fetcher(working_page) as fetch:
+                await assert_statistics_account(working_page, expected_username)
+                result = await collect_statistics(fetch, days=days, top=top, progress=progress)
+                await assert_statistics_account(working_page, expected_username)
+            result['account'] = account
+            if output:
+                output = Path(output)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                temporary = output.with_suffix('.tmp')
+                temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+                temporary.replace(output)
+            return result
     finally:
         if lock:
             lock.release()

@@ -24,6 +24,11 @@ ROOT = Path(__file__).resolve().parent
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
+TOP_RANK_ACTION = '读取播放排行'
+TOP_DETAILS_ACTION = '读取入榜详情与报告'
+STATISTICS_ACTIONS = {TOP_RANK_ACTION, TOP_DETAILS_ACTION}
+
+
 class Publisher:
     def __init__(self, root: tk.Tk, *, fixed_account=None):
         self.root = root
@@ -44,7 +49,7 @@ class Publisher:
         self.login_status = tk.StringVar(value="")
         self.quota_status = tk.StringVar(value="单账号每日最多 120 条（曼谷时间）· 单标签顺序发布 · 每条间隔随机 5–10 分钟")
         self.controls: list = []
-        root.title("视频号发布助手 v1.12.33")
+        root.title("视频号发布助手 v1.12.34")
         icon = ROOT / "assets" / "publisher-mark.ico"
         if sys.platform == "win32" and icon.is_file():
             root.iconbitmap(default=str(icon))
@@ -95,7 +100,7 @@ class Publisher:
         login.grid(row=0, column=3)
         add = ttk.Button(accounts, text=ADD_ACCOUNT_ACTION, command=self.add_account)
         add.grid(row=0, column=4, padx=(8, 0))
-        stats = ttk.Button(accounts, text='近7天Top10与分析', command=self.show_statistics)
+        stats = ttk.Button(accounts, text='近7天Top50与分析', command=self.show_statistics)
         stats.grid(row=0, column=5, padx=(8,0))
         self.controls.extend([check, login, add, stats])
         ttk.Label(panel, textvariable=self.login_status, style="Muted.TLabel").grid(row=3, column=0, sticky="w", pady=(1, 16))
@@ -195,9 +200,11 @@ class Publisher:
     def show_statistics(self):
         if self.busy:
             return
+        from channels_analytics import MAX_ANALYSIS_VIDEOS
+
         self.stats_path = ROOT/'.local/gui/reports'/f'video-top-{datetime.now():%Y%m%d-%H%M%S-%f}.json'
-        self.start(['stats', '--account', self.account.get(), '--days', '7', '--top', '10',
-                    '--output', str(self.stats_path), '--details'], '读取播放Top10')
+        self.start(['stats', '--account', self.account.get(), '--days', '7', '--top', str(MAX_ANALYSIS_VIDEOS),
+                    '--output', str(self.stats_path), '--details'], TOP_RANK_ACTION)
 
     def show_statistics_details(self, snapshot_path):
         if self.busy:
@@ -205,7 +212,7 @@ class Publisher:
         self.stats_path = Path(snapshot_path)
         self.stats_details_path = ROOT/'.local/gui/reports'/f'video-details-{datetime.now():%Y%m%d-%H%M%S-%f}.json'
         self.start(['stats-details', '--account', self.account.get(), '--snapshot', str(self.stats_path),
-                    '--output', str(self.stats_details_path)], '读取Top10详情与报告')
+                    '--output', str(self.stats_details_path)], TOP_DETAILS_ACTION)
 
     def open_statistics_report(self, path):
         path = Path(path)
@@ -400,15 +407,18 @@ class Publisher:
         self.poll_id = self.root.after(120, self.poll)
 
     def task_finished(self, code, action):
-        if action not in {'读取播放Top10', '读取Top10详情与报告'} or code or not getattr(self, 'stats_path', None):
+        if action not in STATISTICS_ACTIONS or not getattr(self, 'stats_path', None):
             return
-        result = json.loads(self.stats_path.read_text(encoding='utf-8'))
         snapshot_path = self.stats_path
-        detail_path = self.stats_details_path if action == '读取Top10详情与报告' else result.get('details_path')
-        details = json.loads(Path(detail_path).read_text(encoding='utf-8')) if detail_path else None
+        if not snapshot_path.is_file():
+            return
+        result = json.loads(snapshot_path.read_text(encoding='utf-8'))
+        detail_path = self.stats_details_path if action == TOP_DETAILS_ACTION else result.get('details_path')
+        details = json.loads(Path(detail_path).read_text(encoding='utf-8')) if detail_path and Path(detail_path).is_file() else None
         report_path = details.get('report_path') if details else None
+        count = len(result['top'])
         window = tk.Toplevel(self.root)
-        window.title('最近7天发表视频 · 当前累计播放Top10')
+        window.title(f'最近7天发表视频 · 当前累计播放 Top{count}' if count else '最近7天发表视频')
         window.geometry('1240x580')
         panel = ttk.Frame(window, padding=18)
         panel.pack(fill='both', expand=True)
@@ -419,7 +429,12 @@ class Publisher:
         columns = [('rank','排名',45),('title','短标题',360),('published','发表时间（曼谷）',160),('views','累计播放',90)]
         if details:
             columns += [('completion','完播率',85),('average','平均观看/秒',100),('follows','关注',65),('recommend','推荐占比',85)]
-        tree = ttk.Treeview(panel, columns=tuple(c[0] for c in columns), show='headings', height=11)
+        table = ttk.Frame(panel)
+        table.pack(fill='both', expand=True)
+        tree = ttk.Treeview(table, columns=tuple(c[0] for c in columns), show='headings', height=15)
+        scrollbar = ttk.Scrollbar(table, orient='vertical', command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side='right', fill='y')
         for key, text, width in columns:
             tree.heading(key, text=text);tree.column(key,width=width,anchor='e' if key=='views' else 'w')
         by_id = {v['id']:v for v in details['videos']} if details else {}
@@ -431,15 +446,22 @@ class Publisher:
                 from channels_report import fmt, recommend_share
                 values += [fmt(v.get('completion_rate'),percent=True),fmt(v.get('average_watch_seconds')),fmt(v.get('follows'),decimals=0),fmt(recommend_share(v),percent=True)]
             tree.insert('', 'end', values=values)
-        tree.pack(fill='both', expand=True)
-        ttk.Label(panel, text=f'结果已保存：{detail_path or snapshot_path}', wraplength=1150).pack(anchor='w',pady=(10,0))
+        tree.pack(side='left', fill='both', expand=True)
+        ttk.Label(panel, text=f'结果已保存：{detail_path if details else snapshot_path}',
+                  wraplength=1150).pack(anchor='w',pady=(10,0))
         buttons = ttk.Frame(panel);buttons.pack(fill='x',pady=(10,0))
-        ttk.Button(buttons, text=f'读取这{len(result["top"])}条详情并生成报告', command=lambda:self.show_statistics_details(snapshot_path)).pack(side='left')
+        if count:
+            ttk.Button(buttons, text=f'刷新这{count}条的详情' if report_path else f'读取这{count}条详情并生成报告',
+                       command=lambda: self.show_statistics_details(snapshot_path)).pack(side='left')
         if report_path:
             ttk.Button(buttons, text='打开分析报告', command=lambda:self.open_statistics_report(report_path)).pack(side='left',padx=10)
         ttk.Button(buttons, text='关闭', command=window.destroy).pack(side='right')
-        self.status.set(f'已读取Top10 · {len(result["top"])} 条'+(' · 详情与分析报告已生成' if report_path else ''))
-        if report_path:
+        if not count:
+            self.status.set('最近 7 天没有符合条件的作品')
+        elif code:
+            self.status.set('排行已保存 · 详情读取未完成，可重试')
+        elif report_path:
+            self.status.set(f'Top{count} 详情与分析报告已生成')
             self.open_statistics_report(report_path)
 
     def on_event(self, kind, payload):

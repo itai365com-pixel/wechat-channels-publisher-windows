@@ -8,22 +8,22 @@ from pathlib import Path
 import time
 from urllib.parse import urlsplit
 
-from patchright.async_api import async_playwright
-from conf import BASE_DIR, LOCAL_CHROME_PATH
+from patchright.async_api import Error as BrowserError
+from conf import BASE_DIR
 from daily_publish_limit import BANGKOK
 from publisher_lock import AccountLock
-from publish_verification import check_session
-from utils.base_social_media import set_init_script
-from channels_statistics import StatisticsReadError
+from publish_verification import LoginRequired, ensure_signed_in
+from channels_statistics import StatisticsReadError, assert_statistics_account, navigation_interrupted, statistics_page
 
+MAX_ANALYSIS_VIDEOS = 50
 METRICS = ('browse', 'like', 'comment', 'forward', 'fav', 'follow')
 
 
 def load_selection(path, account):
     snapshot = json.loads(Path(path).read_text(encoding='utf-8'))
     targets = snapshot.get('top')
-    if not snapshot.get('complete') or not isinstance(targets, list) or not 1 <= len(targets) <= 10:
-        raise StatisticsReadError('请选择已完整读取、包含1至10条作品的Top10结果。')
+    if not snapshot.get('complete') or not isinstance(targets, list) or not 1 <= len(targets) <= MAX_ANALYSIS_VIDEOS:
+        raise StatisticsReadError(f'请选择已完整读取、包含 1 至 {MAX_ANALYSIS_VIDEOS} 条作品的排名。')
     if snapshot.get('account') != account:
         raise StatisticsReadError('Top10结果所属账号与当前账号不一致，请重新读取。')
     ids = [r.get('id') for r in targets]
@@ -140,24 +140,19 @@ async def collect_details(snapshot, find_objects, fetch_loss, fetch_flow, *, pro
     return result
 
 
-async def read_details(account, snapshot_path, *, output=None, headless=True, acquire_lock=True, progress=None):
+async def read_details(account, snapshot_path, *, output=None, headless=True, acquire_lock=True, progress=None,
+                       page=None, expected_username=None):
     snapshot = load_selection(snapshot_path, account)
     root = Path(BASE_DIR)
     account_file = root/'cookies'/f'tencent_{account}.json'
-    if not account_file.is_file():
-        raise StatisticsReadError('请先扫码登录此视频号，再读取详情。')
     lock = AccountLock(root/'.local/gui/account-locks', account).acquire() if acquire_lock else None
     progress = progress or (lambda text: print(text, flush=True))
     tasks, captures = set(), []
     stage = '启动统计浏览器'
     try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(executable_path=LOCAL_CHROME_PATH, headless=headless)
+        async with statistics_page(account_file, headless=headless, page=page) as page:
+            filter_error = None
             try:
-                context = await browser.new_context(storage_state=str(account_file), viewport={'width':1440,'height':1000})
-                await set_init_script(context)
-                page = await context.new_page()
-                filter_error = None
                 async def filter_list(route):
                     nonlocal filter_error
                     if not urlsplit(route.request.url).path.endswith('/statistic/post_list'):
@@ -166,14 +161,13 @@ async def read_details(account, snapshot_path, *, output=None, headless=True, ac
                         body = selection_filter(route.request.post_data_json, snapshot)
                         await route.continue_(post_data=json.dumps(body))
                     except Exception:
-                        filter_error = '数据中心日期筛选未完成，请更新程序或重新读取Top10。'
+                        filter_error = '数据中心日期筛选未完成，请重新读取排行。'
                         await route.abort()
                 # Make both visible rows and API lookup use the saved ranking's
                 # exact date range, including when refreshing it on another day.
-                await page.route('**/statistic/post_list*', filter_list)
                 async def observe(response):
                     path = urlsplit(response.url).path
-                    if not any(path.endswith('/statistic/'+suffix) for suffix in
+                    if urlsplit(response.url).netloc != 'channels.weixin.qq.com' or not any(path.endswith('/statistic/'+suffix) for suffix in
                                ('post_list', 'get_feed_lost_rate', 'feed_aggreagate_data_by_tab_type')):
                         return
                     try:
@@ -184,10 +178,17 @@ async def read_details(account, snapshot_path, *, output=None, headless=True, ac
                 def observed(response):
                     task = asyncio.create_task(observe(response)); tasks.add(task); task.add_done_callback(tasks.discard)
                 page.on('response', observed)
+                await page.route('**/statistic/post_list*', filter_list)
                 async def waiting(predicate, seconds=45):
                     deadline = time.monotonic()+seconds
                     while time.monotonic() < deadline:
-                        check_session(page)
+                        try:
+                            await ensure_signed_in(page)
+                        except BrowserError as error:
+                            if not navigation_interrupted(error):
+                                raise
+                            await asyncio.sleep(.3)
+                            continue
                         if filter_error:
                             raise StatisticsReadError(filter_error)
                         matches = [c for c in captures if predicate(c)]
@@ -196,19 +197,26 @@ async def read_details(account, snapshot_path, *, output=None, headless=True, ac
                         await asyncio.sleep(.3)
                     raise StatisticsReadError('视频详情加载超时，请检查网络或重新登录。')
                 async def nav(text):
-                    deadline = time.monotonic()+30
+                    deadline = time.monotonic()+35
                     while time.monotonic() < deadline:
-                        check_session(page)
-                        for node in await page.get_by_text(text, exact=True).all():
-                            if not await node.is_visible():
-                                parent = node
-                                for _ in range(4):
-                                    parent = parent.locator('..')
-                                    if await parent.is_visible():
-                                        await parent.hover(timeout=5000); await asyncio.sleep(.3); break
-                            if await node.is_visible():
-                                await node.click(timeout=8000); await asyncio.sleep(.5); return
-                        await asyncio.sleep(.3)
+                        try:
+                            await ensure_signed_in(page)
+                            nodes = page.get_by_text(text, exact=True)
+                            if text == '视频数据' and await nodes.count():
+                                # The collapsed menu renders the same submenu in two layouts.
+                                # The first anchor remains the same read-only route when hidden.
+                                link = nodes.first.locator('xpath=ancestor::a[1]')
+                                if await link.count() == 1:
+                                    await link.dispatch_event('click', timeout=4000)
+                                    return
+                            for node in await nodes.all():
+                                if await node.is_visible():
+                                    await node.click(timeout=5000)
+                                    return
+                        except BrowserError as error:
+                            if not navigation_interrupted(error):
+                                raise
+                        await asyncio.sleep(.4)
                     raise StatisticsReadError('未找到数据中心入口：'+text)
                 async def api(template, updates):
                     body = copy.deepcopy(template['payload'])
@@ -218,11 +226,14 @@ async def read_details(account, snapshot_path, *, output=None, headless=True, ac
                     headers = {k:v for k,v in template['headers'].items() if k.lower() not in
                                ('cookie','content-length','host','connection')}
                     try:
-                        response = await context.request.post(template['url'], data=body, headers=headers, timeout=45000)
-                        if not 200 <= response.status < 300:
-                            raise StatisticsReadError(f'视频统计请求失败（HTTP {response.status}）。')
-                        payload = await response.json()
-                    except StatisticsReadError:
+                        response = await page.context.request.post(template['url'], data=body, headers=headers, timeout=45000)
+                        try:
+                            if not response.ok:
+                                raise StatisticsReadError(f'视频统计请求失败（HTTP {response.status}）。')
+                            payload = await response.json()
+                        finally:
+                            await response.dispose()
+                    except (StatisticsReadError, LoginRequired):
                         raise
                     except Exception:
                         # Request exceptions may contain authentication URLs. Never print them.
@@ -231,9 +242,11 @@ async def read_details(account, snapshot_path, *, output=None, headless=True, ac
                         raise StatisticsReadError('视频统计接口未成功，可能登录失效、操作频繁或平台接口变化。')
                     return payload.get('data') or {}
                 stage = '进入数据中心'
-                await page.goto('https://channels.weixin.qq.com/platform', wait_until='domcontentloaded', timeout=45000)
-                await nav('数据中心'); await nav('视频数据'); await nav('单篇视频')
+                await page.goto('https://channels.weixin.qq.com/platform', wait_until='commit', timeout=45000)
+                await nav('视频数据')
+                await nav('单篇视频')
                 listing = await waiting(lambda c:c['path'].endswith('/statistic/post_list'))
+                await assert_statistics_account(page, expected_username)
                 progress('已进入数据中心，核对选定作品身份。')
                 # Capture the actual UI's descending-play list (observed fourth data column).
                 header = page.locator('th').nth(4)
@@ -307,11 +320,12 @@ async def read_details(account, snapshot_path, *, output=None, headless=True, ac
                     return await api(flow_template, {'feedId':feed_id, 'startTs':str(int(start.timestamp())), 'endTs':str(int(end.timestamp()))})
                 stage = '读取选定作品指标'
                 result = await collect_details(snapshot, fixed_objects, loss, flow, progress=progress)
+                await assert_statistics_account(page, expected_username)
                 result['selection_snapshot'] = str(Path(snapshot_path).resolve())
                 if output:
                     save_json(output, result)
                 return result
-            except StatisticsReadError:
+            except (StatisticsReadError, LoginRequired):
                 raise
             except Exception as exc:
                 raise StatisticsReadError(f'{stage}未完成（{type(exc).__name__}），请检查登录或网络后重试；没有修改或发表视频。') from None
@@ -319,7 +333,9 @@ async def read_details(account, snapshot_path, *, output=None, headless=True, ac
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
-                await browser.close()
+                if not page.is_closed():
+                    page.remove_listener('response', observed)
+                    await page.unroute('**/statistic/post_list*', filter_list)
     finally:
         if lock:
             lock.release()

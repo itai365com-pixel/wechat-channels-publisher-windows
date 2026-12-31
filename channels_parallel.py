@@ -10,13 +10,12 @@ import hashlib
 from pathlib import Path
 import random
 import threading
-from urllib.parse import urlsplit
 
 from conf import BASE_DIR
 from patchright.async_api import async_playwright
 from loguru import logger
 from publisher_lock import AccountLock
-from publish_verification import LoginRequired, SubmissionUnconfirmed, ensure_signed_in
+from publish_verification import LoginRequired, SubmissionUnconfirmed, ensure_signed_in, is_management_page
 from publisher_options import cli_schedule, optimize_short_title, short_title_issues
 from batch_table import description_with_tags
 from daily_publish_limit import BANGKOK, DailyPublishBudget, PublishLimitReached, SUBMIT_PHASES
@@ -206,6 +205,9 @@ class ParallelPublisher:
             with Path(row['log']).open('a', encoding='utf-8') as stream:
                 stream.write(f'{datetime.now().isoformat()} {message}\n')
 
+    def needs_backend_recheck(self):
+        return self.record.get('login_recheck_required') or self.record.get('editor_recheck_required')
+
     def preflight(self, *, reconcile=False):
         from video_channels_batch import FINISHED_ITEMS, fingerprint, previous_completion, publication_history, video_digest
         if self.record.get('requires_backend_audit'):
@@ -229,7 +231,7 @@ class ParallelPublisher:
             files.add(file)
             if row.get('status') in FINISHED_ITEMS:
                 continue
-            if (self.record.get('login_recheck_required') and row.get('status') == 'unknown'
+            if (self.needs_backend_recheck() and row.get('status') == 'unknown'
                     and row.get('phase') == 'submit_started' and row.get('submit_clicked_at')):
                 pending.append(row)
                 continue
@@ -331,36 +333,6 @@ class ParallelPublisher:
         self.emit(row, f'标签{slot+1}：封面就绪，排队发表')
         return app, page
 
-    async def select_collection_before_submit(self, row, app, page, slot):
-        try:
-            await app.apply_collection(page)
-        except RuntimeError as error:
-            if isinstance(error, LoginRequired):
-                raise
-            await ensure_signed_in(page)
-            location = urlsplit(page.url)
-            if (
-                location.netloc != 'channels.weixin.qq.com'
-                or location.path.rstrip('/') not in ('/platform', '/platform/post/list')
-                or row.get('phase') != 'finalizing'
-                or row.get('submit_clicked_at')
-                or row.get('quota_reservation')
-                or self.stop.is_set()
-            ):
-                raise
-            row.update(status='failed_before_submit', error=str(error), returncode=1,
-                       finished_at=datetime.now().astimezone().isoformat())
-            self.save()
-            self.emit(row, '发表前跳回后台，重新打开发表页并恢复本条视频一次')
-            self.close_sink(row)
-            app, page = await self.prepare(row, slot)
-            if self.embedded_browser:
-                await self.embedded_browser.assert_channels_account(page, self.embedded_username)
-            row['phase'] = 'finalizing'
-            self.save()
-            await app.apply_collection(page)
-        return app, page
-
     async def publish(self, row, prepared, slot):
         app, page = prepared
         with logger.contextualize(parallel_item=row['fingerprint']):
@@ -371,7 +343,7 @@ class ParallelPublisher:
             self.emit(row, f'标签{slot+1}：核对设置并发表')
             await page.bring_to_front()
             await ensure_signed_in(page)
-            app, page = await self.select_collection_before_submit(row, app, page, slot)
+            await app.apply_collection(page)
             await app.apply_original_statement(page)
             await app.set_thumbnail(page)
             if row.get('schedule'):
@@ -387,6 +359,8 @@ class ParallelPublisher:
                 raise RuntimeError('视频文件与标签任务不一致，尚未点击发表')
             row['before_submit_text'] = '\n'.join(await page.locator('body').all_inner_texts())
             await app.verify_first_frame_cover(page)
+            if is_management_page(page):
+                raise RuntimeError('发表前页面已回到作品管理，正在核对后台。')
             self.emit(row, '正在提交并核验后台记录')
             if self.embedded_browser:
                 await self.embedded_browser.assert_channels_account(page, self.embedded_username)
@@ -446,6 +420,18 @@ class ParallelPublisher:
             self.record['login_recheck_required'] = True
             exc = login_error
         uncertain = row.get('phase') == 'submit_started'
+        if (not login_error and not self.record.get('draft')
+                and row.get('phase') == 'finalizing' and not row.get('submit_clicked_at')
+                and not row.get('quota_reservation') and self.pages
+                and is_management_page(self.pages[row['slot'] - 1])):
+            row['editor_return_count'] = row.get('editor_return_count', 0) + 1
+            self.record['editor_recheck_required'] = True
+            row.update(status='failed_before_submit', returncode=1, error=str(exc),
+                       finished_at=datetime.now().astimezone().isoformat())
+            self.save()
+            self.emit(row, '页面跳回作品管理，先查后台记录')
+            self.close_sink(row)
+            return True
         row.update(status='unknown' if uncertain else 'failed_before_submit', returncode=1,
                    error=str(exc), finished_at=datetime.now().astimezone().isoformat())
         self.save()
@@ -512,7 +498,7 @@ class ParallelPublisher:
         from channels_publish_review import read_recovery_matches, resolve_recovery_match
 
         rows = self.preflight()
-        self.event('batch_wait', '已登录，正在只读核对后台，确认后继续原队列')
+        self.event('batch_wait', '正在只读核对后台，确认后继续原队列')
         if self.record.get('draft'):
             if any(row.get('phase') in SUBMIT_PHASES for row in rows):
                 raise SubmissionUnconfirmed('草稿已尝试保存，请先在草稿箱核对结果。')
@@ -525,6 +511,8 @@ class ParallelPublisher:
                     attempts = (row, *row.get('previous_attempts', ()))
                     if not proof and any(a.get('submit_clicked_at') or a.get('quota_reservation') for a in attempts):
                         raise SubmissionUnconfirmed('已有提交记录，后台暂未确认。')
+                    if not proof and row.get('editor_return_count', 0) >= 2:
+                        raise SubmissionUnconfirmed('发表页连续返回后台，且仍未确认对应作品。')
                 except SubmissionUnconfirmed as error:
                     unresolved.append(f'{Path(row["file"]).name} {error}')
                     continue
@@ -547,6 +535,7 @@ class ParallelPublisher:
             if unresolved:
                 raise SubmissionUnconfirmed('；'.join(unresolved))
         self.record.pop('login_recheck_required', None)
+        self.record.pop('editor_recheck_required', None)
         self.save()
         self.event('log', '后台查重通过，继续原发布队列。\n')
 
@@ -566,7 +555,7 @@ class ParallelPublisher:
                 self.embedded_username = await self.embedded_browser.verify_channels(pages[0], cookie)
                 if self.stop.is_set():
                     return
-                if self.record.get('login_recheck_required'):
+                if self.needs_backend_recheck():
                     await self.recheck_after_login(pages[0], self.embedded_username)
                 self.pages = pages[:min(self.tabs, len(jobs))]
                 await self.scheduler.run(jobs, self.prepare, self.publish, self.failure, self.cancelled,
@@ -583,7 +572,7 @@ class ParallelPublisher:
                 self.context = context
                 try:
                     self.pages = [await context.new_page() for _ in range(max(1, min(self.tabs, len(jobs))))]
-                    if self.record.get('login_recheck_required'):
+                    if self.needs_backend_recheck():
                         username, _ = _session_identity(cookie)
                         await self.recheck_after_login(self.pages[0], username)
                     await self.scheduler.run(jobs, self.prepare, self.publish, self.failure, self.cancelled,
@@ -613,7 +602,7 @@ class ParallelPublisher:
                     if status == 'completed':
                         self.record.pop('next_round_at', None)
                     return self.finish(status, 0)
-                if self.record.get('login_recheck_required'):
+                if self.needs_backend_recheck():
                     await self.run_round([])
                     continue
                 if not draft:
@@ -654,6 +643,8 @@ class ParallelPublisher:
                 await self.run_round(jobs)
                 if self.login_required:
                     raise self.login_required
+                if self.needs_backend_recheck():
+                    continue
                 self.record.pop('round_in_progress', None)
                 self.save()
                 if any(row.get('status') in ('unknown','failed_before_submit') for row in jobs if id(row) in self.started):

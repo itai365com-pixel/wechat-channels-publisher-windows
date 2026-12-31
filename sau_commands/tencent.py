@@ -205,42 +205,29 @@ async def run(args):
         print("valid" if is_valid else "invalid")
         return 0 if is_valid else 1
 
-    if args.action == 'stats-details':
-        from channels_analytics import read_details, save_json
-        from channels_report import write_report
+    if args.action in ('stats', 'stats-details'):
         held = os.environ.get('SAU_ACCOUNT_LOCK_HELD', '').casefold() == args.account.casefold()
-        result = await read_details(args.account, args.snapshot, output=args.output,
-                                    headless=args.headless, acquire_lock=not held)
-        report = args.output.with_suffix('.html')
-        write_report(result, report)
-        result['report_path'] = str(report.resolve())
-        save_json(args.output, result)
-        print(f'已读取固定 {len(result["videos"])} 条详情；分析报告：{report}')
-        return 0
+        if args.action == 'stats-details':
+            from channels_report import generate_analysis
 
-    if args.action == 'stats':
-        from channels_statistics import read_statistics
+            await generate_analysis(args.account, args.output, snapshot_path=args.snapshot,
+                                    headless=args.headless, acquire_lock=not held)
+            return 0
         output = args.output or Path(BASE_DIR)/'.local/gui/reports'/f'video-top-{datetime.now():%Y%m%d-%H%M%S-%f}.json'
-        held = os.environ.get('SAU_ACCOUNT_LOCK_HELD', '').casefold() == args.account.casefold()
+        if args.details:
+            from channels_report import generate_analysis
+
+            await generate_analysis(args.account, output, days=args.days, top=args.top,
+                                    headless=args.headless, acquire_lock=not held)
+            return 0
+        from channels_statistics import read_statistics
+
         result = await read_statistics(args.account, days=args.days, top=args.top, output=output,
                                        headless=args.headless, acquire_lock=not held)
         print(f'近{args.days}天正常发表视频 {result["eligible_video_count"]} 条；按当前累计播放量排名：')
         for row in result['top']:
             print(f'{row["rank"]}. {row["views"]:,} 播放 · {" ".join(row["title"].split())}')
         print(f'统计结果：{output}')
-        if args.details and result['top']:
-            from channels_analytics import read_details, save_json
-            from channels_report import write_report
-            detail_output = Path(output).with_name(Path(output).stem+'-details.json')
-            details = await read_details(args.account, output, output=detail_output,
-                                         headless=args.headless, acquire_lock=not held)
-            report = detail_output.with_suffix('.html')
-            write_report(details, report)
-            details['report_path'] = str(report.resolve())
-            save_json(detail_output, details)
-            result['details_path'], result['report_path'] = str(detail_output.resolve()), str(report.resolve())
-            save_json(output, result)
-            print(f'详情与分析报告：{report}')
         return 0
 
     publish_strategy = TENCENT_PUBLISH_STRATEGY_SCHEDULED if args.schedule else TENCENT_PUBLISH_STRATEGY_IMMEDIATE

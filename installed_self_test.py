@@ -30,7 +30,7 @@ def main(arguments=None):
         from batch_table import read_tables, records_from_rows, match_records
         from daily_publish_limit import BANGKOK, DailyPublishBudget, DailyPublishLimitReached
         from video_channels_batch import BatchPublisher, DEFAULT_FOLDER
-        from video_channels_gui import Publisher
+        from video_channels_gui import Publisher, TOP_RANK_ACTION
         import channels_analytics
         import channels_report
 
@@ -142,7 +142,7 @@ def main(arguments=None):
                     opened=[]
                     app.open_statistics_report=lambda path:opened.append(str(path))
                     app.stats_path=ranking
-                    app.task_finished(0,'读取播放Top10')
+                    app.task_finished(0,TOP_RANK_ACTION)
                     single.update_idletasks()
                     def widgets(widget):
                         yield widget
@@ -154,6 +154,8 @@ def main(arguments=None):
                     app.start=lambda arguments,action:calls.append((arguments,action))
                     app.show_statistics_details(ranking)
                     assert calls[0][0][0]=='stats-details' and str(ranking) in calls[0][0]
+                    app.show_statistics()
+                    assert calls[1][0][0]=='stats' and '50' in calls[1][0] and '--details' in calls[1][0]
                 if app.poll_id: single.after_cancel(app.poll_id)
             finally:
                 single.destroy()

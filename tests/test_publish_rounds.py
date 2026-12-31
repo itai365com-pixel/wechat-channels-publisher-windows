@@ -82,35 +82,44 @@ class SimulatedPublisher(ParallelPublisher):
 
 
 class RoundTests(unittest.IsolatedAsyncioTestCase):
-    async def test_collection_recovers_once_when_editor_returns_to_management(self):
+    async def test_editor_return_to_management_requires_backend_check_before_retry(self):
         with TemporaryDirectory() as folder:
-            row = {'file': 'demo.mp4', 'status': 'running', 'phase': 'finalizing'}
-            record = {'account': 'demo', 'items': [row]}
-            with patch('channels_parallel.BASE_DIR', folder):
-                runner = ParallelPublisher(Path(folder, 'queue.json'), record=record, event=lambda *_: None)
-            def page(url):
-                return SimpleNamespace(url=url, is_closed=lambda: False, locator=lambda _: SimpleNamespace(
-                    count=AsyncMock(return_value=0)))
+            runner = self.publisher(folder, Clock(), 1)
+            row = runner.record['items'][0]
+            row.update(slot=1, phase='finalizing')
+            page = SimpleNamespace(url='https://channels.weixin.qq.com/platform/post/list',
+                                   is_closed=lambda: False, locator=lambda _: SimpleNamespace(
+                                       count=AsyncMock(return_value=0)))
+            runner.pages = [page]
+            self.assertTrue(await runner.failure(row, RuntimeError('提交按钮消失')))
+            self.assertTrue(runner.record['editor_recheck_required'])
+            self.assertEqual(row['editor_return_count'], 1)
+            self.assertNotIn('submit_clicked_at', row)
 
-            manager = page('https://channels.weixin.qq.com/platform/post/list')
-            editor = page('https://channels.weixin.qq.com/platform/post/create')
-            missing = RuntimeError('发布页面未发现“添加到合集”入口')
-            first = SimpleNamespace(apply_collection=AsyncMock(side_effect=missing))
-            second = SimpleNamespace(apply_collection=AsyncMock(side_effect=missing))
+            with patch.object(runner,'preflight',return_value=[row]), \
+                 patch('channels_publish_review.read_recovery_matches',AsyncMock(return_value=[[]])):
+                await runner.recheck_after_login(page,'correct')
+                self.assertFalse(runner.needs_backend_recheck())
+                self.assertEqual(row['status'],'failed_before_submit')
 
-            with patch.object(runner, 'prepare', AsyncMock(return_value=(second, editor))) as prepare:
-                with self.assertRaisesRegex(RuntimeError, '添加到合集'):
-                    await runner.select_collection_before_submit(row, first, manager, 0)
-                prepare.assert_awaited_once_with(row, 0)
-                second.apply_collection.assert_awaited_once_with(editor)
+                self.assertTrue(await runner.failure(row, RuntimeError('提交按钮再次消失')))
+                self.assertEqual(row['editor_return_count'],2)
+                with self.assertRaisesRegex(SubmissionUnconfirmed,'连续返回后台'):
+                    await runner.recheck_after_login(page,'correct')
+                self.assertTrue(runner.needs_backend_recheck())
 
-            for page, token in ((editor, None), (manager, {'id': 'submitted'})):
-                with self.subTest(url=page.url, submitted=bool(token)):
-                    row['quota_reservation'] = token
-                    with patch.object(runner, 'prepare', AsyncMock()) as prepare:
-                        with self.assertRaisesRegex(RuntimeError, '添加到合集'):
-                            await runner.select_collection_before_submit(row, first, page, 0)
-                        prepare.assert_not_awaited()
+    async def test_submit_does_not_reserve_on_management_page(self):
+        from uploader.tencent_uploader.main import TencentBaseUploader
+
+        page = SimpleNamespace(url='https://channels.weixin.qq.com/platform/post/list',
+                               is_closed=lambda: False, locator=lambda _: SimpleNamespace(
+                                   count=AsyncMock(return_value=0)))
+        with TemporaryDirectory() as folder, \
+             patch('uploader.tencent_uploader.main.BASE_DIR',folder), \
+             patch('uploader.tencent_uploader.main.DailyPublishBudget') as budget:
+            with self.assertRaisesRegex(SubmissionUnconfirmed,'发表页已回到后台'):
+                await TencentBaseUploader.submit_publish(SimpleNamespace(),page)
+            budget.return_value.reserve.assert_not_called()
 
     async def test_cover_fallback_only_for_platform_cover_timeout(self):
         video = SimpleNamespace(thumbnail_landscape_path=None, thumbnail_portrait_path=None,

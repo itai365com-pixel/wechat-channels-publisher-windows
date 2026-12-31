@@ -20,7 +20,7 @@ from conf import BASE_DIR, DEBUG_MODE, LOCAL_CHROME_HEADLESS, LOCAL_CHROME_PATH
 from uploader.base_video import BaseVideoUploader
 from utils.base_social_media import set_init_script
 from utils.log import tencent_logger
-from publish_verification import SubmissionUnconfirmed, ensure_signed_in, visible_feedback, check_rejection, verify_management_record
+from publish_verification import SubmissionUnconfirmed, ensure_signed_in, is_management_page, visible_feedback, check_rejection, verify_management_record
 from daily_publish_limit import DailyPublishBudget
 from channels_account_names import name_from_auth_data, remember_account_name
 
@@ -1065,6 +1065,8 @@ class TencentBaseUploader(BaseVideoUploader):
         budget, token, clicked = DailyPublishBudget(BASE_DIR), None, False
         try:
             await ensure_signed_in(page)
+            if is_management_page(page):
+                raise SubmissionUnconfirmed('发表页已回到后台，请核对已有作品后再继续。')
             await self._dismiss_switch_account_dialog(page)
             publish_btn = page.get_by_role("button", name="发表", exact=True).first if not is_draft else page.get_by_role("button", name="保存草稿").first
             await publish_btn.wait_for(state='visible', timeout=max(100, int(transition_timeout * 1000)))
@@ -1074,6 +1076,9 @@ class TencentBaseUploader(BaseVideoUploader):
                 raise SubmissionUnconfirmed('发表按钮不可用，未确认提交；请核对页面提示。')
             editor = page.locator('div.input-editor').first
             caption = await editor.inner_text() if await editor.count() else getattr(self, 'desc', '')
+            await ensure_signed_in(page)
+            if is_management_page(page):
+                raise SubmissionUnconfirmed('发表页已回到后台，请核对已有作品后再继续。')
             if not is_draft:
                 account = getattr(self, 'quota_account', None) or Path(self.account_file).stem.removeprefix('tencent_')
                 token = budget.reserve(account, quota_attempt_key or os.environ.get('SAU_PUBLISH_ATTEMPT'))
@@ -1095,10 +1100,7 @@ class TencentBaseUploader(BaseVideoUploader):
                 await ensure_signed_in(page)
                 feedback = await visible_feedback(page)
                 check_rejection(feedback)
-                from urllib.parse import urlsplit
-                url = urlsplit(page.url)
-                management = url.hostname == 'channels.weixin.qq.com' and url.path.rstrip('/') in ('/platform', '/platform/post/list', '/platform/post/draft')
-                if management or any(text in feedback for text in ('发表成功', '发布成功', '保存成功', '已保存')):
+                if is_management_page(page) or any(text in feedback for text in ('发表成功', '发布成功', '保存成功', '已保存')):
                     break
                 await asyncio.sleep(poll_interval)
             else:
